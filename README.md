@@ -116,9 +116,9 @@ All numbers below are produced directly by the locked `v0.2.0` code and persiste
 - **Coupled 2.5-SD embedding-displaced pure intrinsic shift:** With `align="none"`, 100.0% of shifted cells are falsely called DA; with `align="auto"`, Normal-Bundle Macro-WFR alignment engages (`did_align=True`), dropping false DA to **0.0%** while recovering **100.0%** of state-shifted cells (Gene AUPRC `1.000`).
 - **Kang 2018 paired PBMC IFN-$\beta$ (24,673 cells, 8 donors; Seurat-integrated `X_pca`):** DA significant `11.5%`, intrinsic state shift `70.2%`, top 10 genes (`gene_table(10)`, sorted by FDR then $|t|$): `IFITM2, IFIT3, LY6E, CREM, CXCL10, MT2A, OAS1, CCL8, TMSB10, SAMD9`.
 
-![Calibration and Compositional Closure](https://raw.githubusercontent.com/openevidence/fulcrum/main/figures/fig1_calibration_and_closure.png)
+![Calibration and Compositional Closure](figures/fig1_calibration_and_closure.png)
 
-![Power, Localization, and Abundance-vs-State Decomposition](https://raw.githubusercontent.com/openevidence/fulcrum/main/figures/fig2_power_and_decomposition.png)
+![Power, Localization, and Abundance-vs-State Decomposition](figures/fig2_power_and_decomposition.png)
 
 ---
 
@@ -145,7 +145,7 @@ All numbers below are produced directly by the locked `v0.2.0` code and persiste
 
 *(Compare on 30k–60k cells: Milo `k=30` 2.7–10s, Milo `k=100` 5.6–7.6s, CNA 7.4–14s, PB-DESeq2 14–50s, scCODA 56.6s. GPU-vs-GPU repeat runs agree within `~1e-14` (`2.28e-14`–`5.67e-14`); CPU-vs-GPU LFC agrees within `~1.5e-6` at 100k cells, with minor float32 tree-split boundary sensitivity at 1M+ cells and on heterogeneous real atlases.)*
 
-![Clinical Generalization and 10M-Cell Scaling](https://raw.githubusercontent.com/openevidence/fulcrum/main/figures/fig3_clinical_and_scale.png)
+![Clinical Generalization and 10M-Cell Scaling](figures/fig3_clinical_and_scale.png)
 
 ---
 
