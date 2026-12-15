@@ -1,5 +1,7 @@
 # Fulcrum
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf)
+
 **Parameter-free continuous manifold differential abundance and transcriptional state-shift inference for single-cell genomics.**
 
 `Fulcrum` is a cluster-free statistical framework that simultaneously estimates **(1) closure-invariant continuous differential abundance (DA)** and **(2) intrinsic transcriptional state shifts (with gene-level attribution)** across arbitrary multi-covariate experimental designs (`~ condition + batch + age + ...`), scaling from thousands to **10+ million cells** on CPU and CUDA GPUs with calibrated finite-sample FDR control.
