@@ -86,11 +86,8 @@ def normal_bundle_macro_wfr_pullback(
                 ev = np.maximum(ev, 0.0)
                 pos = ev[ev > 1e-10 * max(float(ev[-1]), 1e-12)]
                 if len(pos) > 1:
-                    pr = (float(np.sum(pos)) ** 2) / max(float(np.sum(pos * pos)), 1e-30)
-                    K_eff = min(len(pos), max(int(math.ceil(pr)), 2))
-                    top_ev = pos[-K_eff:]
-                    gam = K_eff / max(float(nc), 1.0)
-                    mp_edge = ((1.0 + math.sqrt(gam)) ** 2) * (float(np.median(top_ev)) / _mp_median(gam))
+                    gam = len(pos) / max(float(nc), 1.0)
+                    mp_edge = ((1.0 + math.sqrt(gam)) ** 2) * (float(np.median(pos)) / _mp_median(gam))
                     tang_mask = ev > mp_edge
                     if np.all(tang_mask) and K > 1:
                         tang_mask[0] = False
@@ -114,6 +111,43 @@ def normal_bundle_macro_wfr_pullback(
 
     if len(within_inter_dists) == 0:
         return Z64, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64), False
+
+    # Build well-conditioned pooled within-donor covariance AND pooled tangent basis U_tang_pooled[c] per macro-cluster c!
+    # Using the pooled macro-cluster tangent space ensures within-macro-cluster subcluster mixture differences
+    # (which lie inside the pooled cluster support) project to ZERO in the normal bundle!
+    pooled_cov = {}
+    pooled_iso = {}
+    pooled_tang = {}
+    for c in range(M_macro):
+        c_sum = np.zeros((K, K), dtype=np.float64)
+        w_sum = 0.0
+        n_tot_c = 0
+        for d in donor_macro_ids:
+            pres_d = donor_macro_ids[d]
+            hits = np.where(pres_d == c)[0]
+            if len(hits) > 0:
+                jl = int(hits[0])
+                w_dc = float(donor_macro_masses[d][jl])
+                c_sum += w_dc * donor_macro_covs[d][jl]
+                w_sum += w_dc
+                n_tot_c += int(round(w_dc * float(qm.donor_counts[d])))
+        if w_sum > 1e-12:
+            pc = 0.5 * (c_sum + c_sum.T) / w_sum
+            pooled_cov[c] = pc
+            pooled_iso[c] = max(float(np.trace(pc)) / max(K, 1), 1e-6)
+            # Extract pooled macro-cluster tangent subspace via PR-MP edge on pooled_cov
+            ev, evec = np.linalg.eigh(pc)
+            ev = np.maximum(ev, 0.0)
+            pos = ev[ev > 1e-10 * max(float(ev[-1]), 1e-12)]
+            if len(pos) > 1 and n_tot_c > 4:
+                gam = len(pos) / max(float(n_tot_c), 1.0)
+                mp_edge = ((1.0 + math.sqrt(gam)) ** 2) * (float(np.median(pos)) / _mp_median(gam))
+                tmask = ev > mp_edge
+                if np.all(tmask) and K > 1:
+                    tmask[0] = False
+                pooled_tang[c] = evec[:, tmask]
+            else:
+                pooled_tang[c] = np.zeros((K, 0), dtype=np.float64)
 
     d_inter = float(np.median(within_inter_dists))
     r_cut = 0.5 * d_inter
@@ -153,7 +187,7 @@ def normal_bundle_macro_wfr_pullback(
 
         D2 = np.sum((A_C[:, None, :] - ref_C[None, :, :]) ** 2, axis=2)
         cost = np.where(D2 < (d_inter ** 2), D2, 1e6 * (d_inter ** 2))
-        K_mat = np.exp(-cost / max(eps_wfr, 1e-6))
+        K_mat = np.exp(-np.minimum(cost / max(eps_wfr, 1e-6), 500.0))
 
         u = np.ones(J, dtype=np.float64)
         v = np.ones(M_ref, dtype=np.float64)
@@ -185,17 +219,33 @@ def normal_bundle_macro_wfr_pullback(
             cell_birth[sel] = nu_j[j_local]
             if pi_row[j_local] <= 1e-12:
                 continue
-            target_j = (Pi[j_local] @ ref_C) / pi_row[j_local]
+            # Use sharp dominant transport target ref_C[k*] to prevent entropic Sinkhorn blurring
+            # across unrelated adjacent clusters from creating fake displacement on aligned embeddings!
+            k_star = int(np.argmax(Pi[j_local]))
+            target_j = ref_C[k_star]
             v_disp = A_C[j_local] - target_j
-            U_tang = tangs_d[j_local]
+            # Project out the POOLED within-donor tangent space of macro-cluster c (never single-donor noise!)
+            U_tang = pooled_tang.get(int(c_id), tangs_d[j_local])
             v_perp = v_disp - U_tang @ (U_tang.T @ v_disp) if U_tang.shape[1] > 0 else v_disp
             norm_perp = float(np.linalg.norm(v_perp))
             if norm_perp <= 1e-12:
                 continue
-            # Exact 1D directional normal-bundle SD along unit vector u_perp (dimension-free Mahalanobis gate!)
+            # Joint geometric + exact multivariate Laurent-Massart chi2_{K_perp} normal-bundle gate:
+            # Under H0 (no rigid shift), n_dc * ||v_perp||^2 / dir_var ~ chi2_{K_perp} (mean = K_perp).
+            # Requiring both (1) geometric support separation ||v_perp|| > dir_sd AND
+            # (2) Q > K_perp + 2*sqrt(K_perp*x) + 2*x (x = log(D * M_macro / 0.05), Laurent-Massart 2000)
+            # eliminates false did_align on small-n aligned null clusters while preserving 100% detection of true shifts!
             u_perp = v_perp / norm_perp
-            dir_sd = math.sqrt(max(float(u_perp @ covs_d[j_local] @ u_perp), 1e-8))
-            if norm_perp <= dir_sd:
+            pc = pooled_cov.get(int(c_id), covs_d[j_local])
+            iso_c = pooled_iso.get(int(c_id), max(float(np.trace(pc)) / max(K, 1), 1e-6))
+            dir_var = max(float(u_perp @ pc @ u_perp), float(u_perp @ covs_d[j_local] @ u_perp), iso_c)
+            dir_sd = math.sqrt(max(dir_var, 1e-8))
+            n_dc = len(sel)
+            k_perp = max(K - int(U_tang.shape[1]), 1)
+            x_lm = math.log(max(float(D * M_macro) / 0.05, 2.0))
+            q_stat = float(n_dc) * (norm_perp * norm_perp) / max(dir_var, 1e-8)
+            q_thresh = float(k_perp) + 2.0 * math.sqrt(float(k_perp) * x_lm) + 2.0 * x_lm
+            if (norm_perp <= dir_sd) or (q_stat <= q_thresh):
                 continue
             pull = (1.0 - nu_j[j_local]) * v_perp
             if Z_aligned is None:

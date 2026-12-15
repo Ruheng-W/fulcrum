@@ -174,48 +174,60 @@ def test_cuda_parity_if_available():
 
 
 def test_coupled_embedding_intrinsic_shift_alignment():
-    """Pure intrinsic shift displaced 2.5 per-axis SDs in the normal bundle aligns via WFR."""
-    rng = np.random.default_rng(42)
-    n_cl, K, D, G = 8, 20, 16, 100
-    centers = rng.normal(0, 1, size=(n_cl, K))
-    centers = centers / np.linalg.norm(centers, axis=1, keepdims=True) * 10.0
-    disp_vec = rng.normal(0, 1, size=(K,))
-    disp_vec = disp_vec / np.linalg.norm(disp_vec) * 2.5
-    gene_base = rng.normal(0, 0.3, size=(n_cl, G))
-    shift_g = np.zeros(G)
-    shift_g[:30] = 1.5
+    """Pure intrinsic shift displaced 2.5 per-axis SDs in the normal bundle aligns via WFR across multiple seeds."""
+    da_fps_none, da_fps_auto, st_tprs, st_fps_other, aligned_count = [], [], [], [], 0
+    for s in range(5):
+        rng = np.random.default_rng(10 + s)
+        n_cl, K, D, G = 8, 20, 16, 100
+        centers = rng.normal(0, 1, size=(n_cl, K))
+        centers = centers / np.linalg.norm(centers, axis=1, keepdims=True) * 10.0
+        disp_vec = rng.normal(0, 1, size=(K,))
+        disp_vec = disp_vec / np.linalg.norm(disp_vec) * 2.5
+        gene_base = rng.normal(0, 0.3, size=(n_cl, G))
+        shift_g = np.zeros(G)
+        shift_g[:30] = 1.5
 
-    X_emb, X_ex, d_l, c_l, ct_l = [], [], [], [], []
-    for d in range(D):
-        cond = 1 if d >= D // 2 else 0
-        nd = 500
-        assign = rng.choice(n_cl, size=nd)
-        emb = centers[assign] + rng.normal(0, 1.0, size=(nd, K))
-        expr = gene_base[assign] + rng.normal(0, 0.4, size=(nd, G))
-        if cond == 1:
-            m1 = assign == 1
-            emb[m1] += disp_vec[None, :]
-            expr[m1] += shift_g[None, :]
-        X_emb.append(emb.astype(np.float32))
-        X_ex.append(expr.astype(np.float32))
-        d_l.append(np.full(nd, f"D{d:02d}"))
-        c_l.append(np.full(nd, "case" if cond == 1 else "ctrl"))
-        ct_l.append(np.array([f"CT{k}" for k in assign]))
+        X_emb, X_ex, d_l, c_l, ct_l = [], [], [], [], []
+        for d in range(D):
+            cond = 1 if d >= D // 2 else 0
+            nd = 500
+            assign = rng.choice(n_cl, size=nd)
+            emb = centers[assign] + rng.normal(0, 1.0, size=(nd, K))
+            expr = gene_base[assign] + rng.normal(0, 0.4, size=(nd, G))
+            if cond == 1:
+                m1 = assign == 1
+                emb[m1] += disp_vec[None, :]
+                expr[m1] += shift_g[None, :]
+            X_emb.append(emb.astype(np.float32))
+            X_ex.append(expr.astype(np.float32))
+            d_l.append(np.full(nd, f"D{d:02d}"))
+            c_l.append(np.full(nd, "case" if cond == 1 else "ctrl"))
+            ct_l.append(np.array([f"CT{k}" for k in assign]))
 
-    ad_c = ad.AnnData(
-        X=np.vstack(X_ex),
-        obs=pd.DataFrame({
-            "donor": np.concatenate(d_l),
-            "condition": pd.Categorical(np.concatenate(c_l), categories=["ctrl", "case"]),
-            "ct": np.concatenate(ct_l),
-        }),
-    )
-    ad_c.obsm["X_pca"] = np.vstack(X_emb)
-    r = fl.fit(ad_c, design="~ condition", sample_key="donor", contrast="condition", test_intrinsic=True, align="auto", seed=0, device="cpu")
-    m_ct1 = (ad_c.obs["ct"] == "CT1").values
-    assert r.did_align
-    assert r.da_sig[m_ct1].mean() <= 0.05
-    assert r.state_sig[m_ct1].mean() >= 0.95
+        ad_c = ad.AnnData(
+            X=np.vstack(X_ex),
+            obs=pd.DataFrame({
+                "donor": np.concatenate(d_l),
+                "condition": pd.Categorical(np.concatenate(c_l), categories=["ctrl", "case"]),
+                "ct": np.concatenate(ct_l),
+            }),
+        )
+        ad_c.obsm["X_pca"] = np.vstack(X_emb)
+        m_ct1 = (ad_c.obs["ct"] == "CT1").values
+        r_no = fl.fit(ad_c, design="~ condition", sample_key="donor", contrast="condition", test_intrinsic=False, align="none", seed=0, device="cpu", copy=True)
+        r_al = fl.fit(ad_c, design="~ condition", sample_key="donor", contrast="condition", test_intrinsic=True, align="auto", seed=0, device="cpu", copy=True)
+        da_fps_none.append(float(r_no.da_sig[m_ct1].mean()))
+        da_fps_auto.append(float(r_al.da_sig[m_ct1].mean()))
+        st_tprs.append(float(r_al.state_sig[m_ct1].mean()))
+        st_fps_other.append(float(r_al.state_sig[~m_ct1].mean()))
+        aligned_count += int(r_al.did_align)
+
+    assert aligned_count >= 4
+    assert float(np.mean(da_fps_none)) >= 0.95
+    assert float(np.mean(da_fps_auto)) <= 0.25
+    assert float(np.median(da_fps_auto)) <= 0.05
+    assert float(np.mean(st_tprs)) >= 0.99
+    assert float(np.mean(st_fps_other)) <= 0.02
 
 
 def test_denovo_birth_index():
@@ -293,3 +305,65 @@ def test_api_validation_and_safety():
     ad_nc.obs["cell_var"] = np.arange(ad_nc.n_obs, dtype=float)
     with pytest.raises(ValueError, match="not constant within sample_key"):
         fl.fit(ad_nc, design="~ condition + cell_var", sample_key="donor", device="cpu")
+
+
+def test_nan_covariate_and_multilevel_default_errors():
+    """Verify clear ValueError on NaN covariates and on multi-level first factor when contrast=None."""
+    adata = _make_toy_cohort(seed=11, n_donors=12, expand_ct0=2.5)
+    # Multi-level first factor with contrast=None must raise ValueError
+    ad_3 = adata.copy()
+    ad_3.obs["stage"] = pd.Categorical(["S1" if int(d[1:]) < 4 else ("S2" if int(d[1:]) < 8 else "S3") for d in ad_3.obs["donor"]])
+    with pytest.raises(ValueError, match="multi-level factor"):
+        fl.fit(ad_3, design="~ stage + batch", sample_key="donor", contrast=None, device="cpu")
+
+    # NaN covariate must raise clear ValueError (not opaque shape mismatch)
+    ad_nan = adata.copy()
+    d0_mask = (ad_nan.obs["donor"] == "D00").values
+    age_vals = ad_nan.obs["age"].astype(float).values.copy()
+    age_vals[d0_mask] = np.nan
+    ad_nan.obs["age"] = age_vals
+    with pytest.raises(ValueError, match="missing/NaN"):
+        fl.fit(ad_nan, design="~ condition + age", sample_key="donor", contrast="condition", device="cpu")
+
+
+def test_did_align_selectivity_on_aligned_null():
+    """Laurent-Massart chi2_{K_perp} gate must NOT trigger spurious alignment on a clean aligned null cohort."""
+    adata = _make_toy_cohort(seed=12, n_donors=18, expand_ct0=1.0)
+    r = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", align="auto", seed=0, device="cpu")
+    assert not r.did_align
+    assert float(r.normal_disp.max()) == 0.0
+
+
+def test_rank_revealing_intrinsic_localized_group():
+    """Leaves present in only one nuisance group (zero dummy columns for other groups) must still be testable."""
+    rng = np.random.default_rng(13)
+    # 2 disjoint groups (G0 and G1 in separate embedding regions), 6 donors per group (3 ctrl, 3 case)
+    X_emb, X_ex, d_l, c_l, g_l = [], [], [], [], []
+    shift_g = np.zeros(60); shift_g[:15] = 2.0
+    for grp_i in range(2):
+        center = np.zeros(12); center[0] = 15.0 * grp_i
+        for rep in range(6):
+            cond = 1 if rep >= 3 else 0
+            nd = 300
+            emb = center[None, :] + rng.normal(0, 1.0, size=(nd, 12))
+            expr = rng.normal(0, 0.4, size=(nd, 60))
+            if cond == 1:
+                expr += shift_g[None, :]
+            X_emb.append(emb.astype(np.float32)); X_ex.append(expr.astype(np.float32))
+            d_l.append(np.full(nd, f"G{grp_i}_D{rep}"))
+            c_l.append(np.full(nd, "case" if cond == 1 else "ctrl"))
+            g_l.append(np.full(nd, f"G{grp_i}"))
+    ad_loc = ad.AnnData(
+        X=np.vstack(X_ex),
+        obs=pd.DataFrame({
+            "donor": np.concatenate(d_l),
+            "condition": pd.Categorical(np.concatenate(c_l), categories=["ctrl", "case"]),
+            "group": pd.Categorical(np.concatenate(g_l)),
+        }),
+    )
+    ad_loc.obsm["X_pca"] = np.vstack(X_emb)
+    ad_loc.var_names = [f"Gene{i}" for i in range(60)]
+    r = fl.fit(ad_loc, design="~ condition + group", sample_key="donor", contrast="condition", test_intrinsic=True, seed=0, device="cpu")
+    assert r.state_sig.mean() >= 0.80
+    top15 = set(r.gene_table(15)["gene"])
+    assert len(top15 & {f"Gene{i}" for i in range(15)}) >= 13

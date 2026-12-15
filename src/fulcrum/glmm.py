@@ -19,6 +19,12 @@ def build_design_matrix(
     identify target contrast column index, and detect discrete strata for batch-stratified permutation.
     """
     dm = patsy.dmatrix(design, sample_meta, return_type="dataframe")
+    if len(dm) != len(sample_meta):
+        dropped = [str(idx) for idx in sample_meta.index if idx not in dm.index][:5]
+        raise ValueError(
+            f"Design formula '{design}' encountered missing/NaN covariate values for samples {dropped}. "
+            f"Impute or filter missing sample-level covariates before calling fit()."
+        )
     X = dm.values.astype(np.float64)
     col_names = list(dm.columns)
     P = X.shape[1]
@@ -28,6 +34,15 @@ def build_design_matrix(
         raise ValueError(f"Design formula '{design}' contains only an intercept; include at least one covariate to test.")
 
     if contrast is None:
+        first_col = col_names[non_int[0]]
+        if "[" in first_col:
+            term_prefix = first_col.split("[", 1)[0] + "["
+            siblings = [c for c in col_names if c.startswith(term_prefix)]
+            if len(siblings) > 1:
+                raise ValueError(
+                    f"First term in design '{design}' is a multi-level factor with columns {siblings}. "
+                    f"Pass `contrast=` explicitly (e.g. contrast='{siblings[0]}')."
+                )
         target_col = non_int[0]
     else:
         # Exact column match first, then exact Patsy factor prefix match (e.g. 'condition[T.case]'),
@@ -192,8 +207,7 @@ def fit_pln_glmm_batch(
 
     # Jeffreys 1/2 prior count stabilization ONLY for full-model logFC reporting
     # (keeps log2FC finite and bounded on tissue-exclusive zero-count leaves; NEVER used in score tests!)
-    rel_off = np.exp(log_off) / np.maximum(np.mean(np.exp(log_off)), 1e-12)
-    C_firth = C + 0.5 * rel_off
+    C_firth = C + 0.5
 
     prev_dev = np.inf
     for it in range(15):
@@ -425,7 +439,9 @@ def fit_null_only_batch(
     # Smyth-EB prior (d0, s02) strictly from X0 null (100% x_p-blind!)
     _, d0, s02, _ = smyth_eb_shrink(np.maximum(phi_raw0, 1e-4), df0)
     # Exact QuasiPoisson minimum variance floor (prevents variance from ever dropping below pure QuasiPoisson!)
-    phi_min = np.mean((kappa / np.maximum(mu0, 1e-8)) / (s2_safe + kappa / np.maximum(mu0, 1e-8)), axis=0)
+    pois_frac = (kappa / np.maximum(mu0, 1e-8)) / (s2_safe + kappa / np.maximum(mu0, 1e-8))
+    w0_sum = np.maximum(np.sum(W0, axis=0), 1e-30)
+    phi_min = np.sum(W0 * pois_frac, axis=0) / w0_sum
     phi_min = np.clip(phi_min, 1e-3, 1.0)
     df_full = float(max(D - P_full, 1))
     df_total = np.full(M, df_full + d0, dtype=np.float64)
@@ -436,9 +452,14 @@ def fit_null_only_batch(
     # while df-rescaling by sqrt(D / (D - P_full)) preserves exact H0 variance!
     log_res0 = np.clip(np.log((C + 0.5) / (mu0 + 0.5)), -3.0, 3.0)
     if X_full_for_wild is not None and D > P_full:
-        # Weighted projection of log_res0 orthogonal to X_full using W0
-        coef_w, _ = _batched_wls(X_full_for_wild, W0, log_res0, ridge=1e-6)
-        log_res_clean = log_res0 - X_full_for_wild @ coef_w.T
+        # Weighted projection of log_res0 orthogonal to X_full using W0 + exact MacKinnon-White HC2 leverage!
+        coef_w, XfWXf = _batched_wls(X_full_for_wild, W0, log_res0, ridge=1e-6)
+        XfWXf_inv = np.linalg.inv(XfWXf)
+        h_full = np.clip(
+            np.einsum("dp,mpq,dq->dm", X_full_for_wild, XfWXf_inv, X_full_for_wild, optimize=True) * W0,
+            0.0, 0.85,
+        )
+        log_res_clean = (log_res0 - X_full_for_wild @ coef_w.T) / np.sqrt(1.0 - h_full)
         # Estimate clean full-model biological variance per anchor
         mu_f = mu0 * np.exp(np.clip(X_full_for_wild @ coef_w.T, -4.0, 4.0))
         num_f = np.sum((C - mu_f) ** 2 - (1.0 - P_full / max(D, 1)) * kappa * mu_f, axis=0)
@@ -452,10 +473,10 @@ def fit_null_only_batch(
         shrink_u = s2_c_post[None, :] / (s2_c_post[None, :] + kappa / np.maximum(mu0, 1e-8))
         u_raw = np.sqrt(np.clip(shrink_u, 0.0, 1.0)) * log_res_clean
         u_raw -= np.mean(u_raw, axis=0, keepdims=True)
-        # HC2/df-corrected variance matching to exact s2_c_post!
-        emp_var = np.sum(u_raw * u_raw, axis=0) / max(D - P_full, 1)
+        # Exact HC2 variance matching to s2_c_post (each donor's leverage already corrected by 1/sqrt(1 - h_full)!)
+        emp_var = np.sum(u_raw * u_raw, axis=0) / max(D, 1)
         scale_u = np.where(emp_var > 1e-10, np.sqrt(np.clip(s2_c_post / np.maximum(emp_var, 1e-10), 0.25, 4.0)), 1.0)
-        u_resid = u_raw * scale_u[None, :] * math.sqrt(D / max(D - P_full, 1))
+        u_resid = u_raw * scale_u[None, :]
     else:
         shrink_u = sigma2_0[None, :] / (sigma2_0[None, :] + kappa / np.maximum(mu0, 1e-8))
         u_raw = np.sqrt(np.clip(shrink_u, 0.0, 1.0)) * log_res0

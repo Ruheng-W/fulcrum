@@ -75,6 +75,7 @@ def test_intrinsic_state_shift(
     n_draws: int = 250,
     seed: int = 0,
     device: str = "auto",
+    eff_n_states: float | None = None,
 ) -> IntrinsicShiftResult:
     """
     Single-pass streaming CSR intrinsic transcriptional state-shift test:
@@ -118,6 +119,7 @@ def test_intrinsic_state_shift(
     gene_best_t = np.zeros(G, dtype=np.float64)
     gene_best_lfc = np.zeros(G, dtype=np.float64)
     gene_best_df = np.full(G, max(D - P_dim, 1), dtype=np.float64)
+    gene_leaf_pvals: list[np.ndarray] = []
 
     for m in range(M):
         s_i, e_i = int(leaf_starts[m]), int(leaf_ends[m])
@@ -135,44 +137,64 @@ def test_intrinsic_state_shift(
         d_counts = np.bincount(d_m, minlength=D).astype(np.float64)
         present = d_counts >= 1.0
         n_pres = int(np.sum(present))
-        if n_pres <= P_dim + 1 or np.linalg.matrix_rank(X[present]) < P_dim:
+        if n_pres < 4:
             continue
 
-        Z_m = np.asarray(Z[idx_m], dtype=np.float64)
-        Y_m = Y[idx_m].toarray().astype(np.float64) if is_sparse else np.asarray(Y[idx_m], dtype=np.float64)
-        R_m = _gcv_ridge_residualize_leaf(Z_m, Y_m)
-
         pres_donors = np.where(present)[0]
-        d_map = np.full(D, -1, dtype=np.int32)
-        d_map[pres_donors] = np.arange(n_pres, dtype=np.int32)
-        R_bar = np.zeros((n_pres, G), dtype=np.float64)
-        np.add.at(R_bar, d_map[d_m], R_m)
         n_sub = d_counts[pres_donors]
-        R_bar /= n_sub[:, None]
-
         n_med = max(float(np.median(n_sub)), 1.0)
         w_sub = n_sub / (n_sub + n_med)
         w_sub /= np.mean(w_sub)
         sw = np.sqrt(w_sub)
 
+        # Rank-revealing SVD basis Q0 for X0_w: automatically drops zero/collinear nuisance
+        # columns (e.g. absent species or tissue compartments in localized leaves) without skipping testable leaves!
         X0_w = X0[pres_donors] * sw[:, None]
         xp_w = xp[pres_donors] * sw
-        R_w = R_bar * sw[:, None]
-        Q0, _ = np.linalg.qr(X0_w, mode="reduced")
-        R_tilde = R_w - Q0 @ (Q0.T @ R_w)
+        U0, s0, _ = np.linalg.svd(X0_w, full_matrices=False)
+        r0 = int(np.sum(s0 > 1e-8 * max(float(s0[0]), 1e-12))) if len(s0) > 0 else 0
+        Q0 = U0[:, :r0]
+        df_m = float(n_pres - r0 - 1)
+        if df_m < 2.0:
+            continue
+
         xp_perp = xp_w - Q0 @ (Q0.T @ xp_w)
         xp_norm2 = float(np.dot(xp_perp, xp_perp))
-        if xp_norm2 <= 1e-10:
+        xp_w_norm2 = float(np.dot(xp_w, xp_w))
+        if xp_norm2 <= 1e-6 * max(xp_w_norm2, 1e-12):
             continue
         xp_unit = xp_perp / math.sqrt(xp_norm2)
 
-        G_sub = R_tilde @ R_tilde.T
+        Z_m = np.asarray(Z[idx_m], dtype=np.float64)
+        Y_m = Y[idx_m].toarray().astype(np.float64) if is_sparse else np.asarray(Y[idx_m], dtype=np.float64)
+        R_m = _gcv_ridge_residualize_leaf(Z_m, Y_m)
+
+        d_map = np.full(D, -1, dtype=np.int32)
+        d_map[pres_donors] = np.arange(n_pres, dtype=np.int32)
+        R_bar = np.zeros((n_pres, G), dtype=np.float64)
+        np.add.at(R_bar, d_map[d_m], R_m)
+        R_bar /= n_sub[:, None]
+
+        R_w = R_bar * sw[:, None]
+        R_tilde = R_w - Q0 @ (Q0.T @ R_w)
+
+        # Natural-scale strictly x_p-blind Wiener biological-signal filter:
+        # Never divides by tiny within-donor variance (so sparse single-UMI genes stay silent!),
+        # while downweighting flat technical-noise genes where donor variance <= within-donor sampling noise!
+        d_local = d_map[d_m]
+        within_dev = R_m - R_bar[d_local]
+        df_within = max(float(len(idx_m) - n_pres), 1.0)
+        s2_within = np.sum(within_dev * within_dev, axis=0) / df_within
+        df_null_m = max(float(n_pres - r0), 1.0)
+        v_tot = np.sum(R_tilde * R_tilde, axis=0) / df_null_m
+        v_tech = s2_within * float(np.mean(w_sub / np.maximum(n_sub, 1.0)))
+        w_wiener = np.clip(1.0 - v_tech / np.maximum(v_tot, 1e-12), 0.0, 1.0)
+        R_filt = R_tilde * w_wiener[None, :] if float(np.sum(w_wiener)) > 1e-6 else R_tilde
+        G_sub = R_filt @ R_filt.T
         G_sub = 0.5 * (G_sub + G_sub.T)
         grams[m][np.ix_(pres_donors, pres_donors)] = G_sub
         leaf_valid_donors[m, pres_donors] = True
         leaf_donor_w[m, pres_donors] = w_sub
-
-        df_m = float(n_pres - P_dim)
         leaf_df_res[m] = df_m
 
         ss_cond = max(float(xp_unit @ G_sub @ xp_unit), 0.0)
@@ -186,6 +208,8 @@ def test_intrinsic_state_shift(
         s2_post_g, _, _, df_tot_g = smyth_eb_shrink(s2_g, np.full(G, df_m, dtype=np.float64))
         t_g = proj_g / np.sqrt(np.maximum(s2_post_g, 1e-12))
         t2_g = t_g * t_g
+        p_g_leaf = 2.0 * student_t.sf(np.abs(t_g), df=np.maximum(df_tot_g, 2.0))
+        gene_leaf_pvals.append(p_g_leaf)
         better = t2_g > gene_max_t2
         gene_max_t2[better] = t2_g[better]
         gene_best_t[better] = t_g[better]
@@ -201,6 +225,7 @@ def test_intrinsic_state_shift(
     golden = 0.5 * (1.0 + math.sqrt(5.0))
     m_neg, m_pos, p_neg = -1.0 / golden, golden, golden / math.sqrt(5.0)
 
+    perm_thresh = int(math.ceil(1.0 / max(alpha, 1e-4))) + 1
     if use_perm:
         uniq_strata = np.unique(batch_strata)
         strata_idx = [np.where(batch_strata == s)[0] for s in uniq_strata]
@@ -214,15 +239,17 @@ def test_intrinsic_state_shift(
             xb = xp.copy()
             for idx_s in strata_idx:
                 xb[idx_s] = xb[rng.permutation(idx_s)]
-            key = tuple(np.round(xb - np.mean(xb), 6))
+            xb_c = xb - np.mean(xb)
+            key = tuple(np.round(xb_c, 6))
             if key in seen_c:
                 continue
             seen_c.add(key)
+            seen_c.add(tuple(np.round(-xb_c, 6)))
             plist.append(xb)
         B = len(plist)
         perm_mat = np.vstack(plist)
-    else:
-        xi_mat = np.where(rng.random((B, D)) < p_neg, m_neg, m_pos)
+    # Always pre-generate Mammen multipliers for any localized leaf whose own present-donor permutation count < perm_thresh!
+    xi_mat = np.where(rng.random((B, D)) < p_neg, m_neg, m_pos)
 
     null_F = np.zeros((B, M), dtype=np.float64)
     active_leaves = np.where(leaf_df_res >= 1.0)[0]
@@ -230,12 +257,19 @@ def test_intrinsic_state_shift(
         pres = leaf_valid_donors[m]
         sw = np.sqrt(leaf_donor_w[m, pres])
         X0_w = X0[pres] * sw[:, None]
-        Q0, _ = np.linalg.qr(X0_w, mode="reduced")
+        U0, s0, _ = np.linalg.svd(X0_w, full_matrices=False)
+        r0 = int(np.sum(s0 > 1e-8 * max(float(s0[0]), 1e-12))) if len(s0) > 0 else 0
+        Q0 = U0[:, :r0]
         G_sub = grams[m][np.ix_(pres, pres)]
         ss_tot = max(float(np.trace(G_sub)), 1e-12)
         df_m = leaf_df_res[m]
 
-        if use_perm:
+        # Check distinct permutations ON THE DONORS ACTUALLY PRESENT IN LEAF m!
+        # Prevents localized small-donor leaves (e.g. single-species 6-sample leaves) from getting 10% identity clones!
+        b_exact_m = count_exact_permutations(xp[pres], batch_strata[pres] if batch_strata is not None else None)
+        use_perm_m = use_perm and (b_exact_m >= perm_thresh)
+
+        if use_perm_m:
             Xp_b = perm_mat[:, pres] * sw[None, :]
             Xp_perp = Xp_b - (Xp_b @ Q0) @ Q0.T
             Xp_unit = Xp_perp / np.maximum(np.linalg.norm(Xp_perp, axis=1, keepdims=True), 1e-12)
@@ -263,26 +297,34 @@ def test_intrinsic_state_shift(
     q_star = alpha
 
     if len(active_leaves) > 0:
-        sub_n = null_F[:, active_leaves]
+        # Exact pivotal transformation across heterogeneous leaf df_m (e.g. single-species df=3 vs shared df=18):
+        # Convert F(1, df_m) -> pivotal z-score = -log10(2 * t_{df_m}.sf(sqrt(F))) so all leaves share one exact null scale!
+        df_act = np.maximum(leaf_df_res[active_leaves], 1.0)
+        obs_piv = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(leaf_obs_F[active_leaves], 0.0)), df=df_act), 1e-300, 1.0))
+        sub_n = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(null_F[:, active_leaves], 0.0)), df=df_act[None, :]), 1e-300, 1.0))
+
         Ms_act = len(active_leaves)
         pool = np.sort(sub_n.ravel())
         K_pool = len(pool)
-        obs_act = leaf_obs_F[active_leaves]
-        pos = np.searchsorted(pool, obs_act, side="left")
+        pos = np.searchsorted(pool, obs_piv, side="left")
         p_act = (1.0 + (K_pool - pos)) / (1.0 + K_pool)
+
+        # Exponential tail splice on pivotal -log10(p) scale above empirical pool max (identical for obs & LOO null!)
         t_max_p = float(pool[-1])
         q95_emp = float(np.quantile(pool, 0.95))
-        df_med = max(float(np.median(leaf_df_res[active_leaves])), 2.0)
-        q95_th = float(student_t.ppf(0.975, df=df_med) ** 2)
-        scale_f = max(q95_emp / max(q95_th, 1e-6), 1.0)
-        above = obs_act > t_max_p
+        scale_z = max(q95_emp / (-math.log10(0.05)), 1.0)
+        above = obs_piv > t_max_p
         if np.any(above):
-            p_th_obs = 2.0 * student_t.sf(np.sqrt(obs_act[above] / scale_f), df=df_med)
-            p_th_max = 2.0 * student_t.sf(np.sqrt(t_max_p / scale_f), df=df_med)
-            p_act[above] = (1.0 / (K_pool + 1.0)) * np.clip(p_th_obs / max(p_th_max, 1e-300), 1e-300, 1.0)
+            p_act[above] = (1.0 / (K_pool + 1.0)) * np.power(10.0, -(obs_piv[above] - t_max_p) / scale_z)
         leaf_pval[active_leaves] = p_act
 
         K_loo = max((B - 1) * Ms_act, 1)
+        p_floor_loo = 1.0 / (K_loo + 1.0)
+        row_max = np.max(sub_n, axis=1)
+        top1_i = int(np.argmax(row_max))
+        max_all = float(row_max[top1_i])
+        max_2nd = float(np.partition(row_max, -2)[-2]) if B >= 2 else max_all
+
         pos_n = np.searchsorted(pool, sub_n, side="left")
         tot_ge = K_pool - pos_n
         null_p_act = np.ones((B, Ms_act), dtype=np.float64)
@@ -290,7 +332,12 @@ def test_intrinsic_state_shift(
             tb = sub_n[b]
             sb = np.sort(tb)
             self_ge = Ms_act - np.searchsorted(sb, tb, side="left")
-            null_p_act[b] = (1.0 + np.maximum(tot_ge[b] - self_ge, 0)) / (1.0 + K_loo)
+            pb = (1.0 + np.maximum(tot_ge[b] - self_ge, 0)) / (1.0 + K_loo)
+            tmax_loo = max_2nd if b == top1_i else max_all
+            ab = tb > tmax_loo
+            if np.any(ab):
+                pb[ab] = p_floor_loo * np.power(10.0, -(tb[ab] - tmax_loo) / scale_z)
+            null_p_act[b] = pb
 
         obs_q = weighted_bh_qvals(p_act)
         min_null_q = np.array([float(np.min(weighted_bh_qvals(null_p_act[b]))) for b in range(B)])
@@ -307,16 +354,21 @@ def test_intrinsic_state_shift(
         leaf_fdr[active_leaves] = np.clip(obs_q * (alpha / q_star), 0.0, 1.0) if q_star > 1e-12 else np.ones_like(obs_q)
 
     leaf_score = -np.log10(np.clip(leaf_pval, 1e-300, 1.0))
-    proj_mat = np.column_stack([leaf_score, leaf_fdr, leaf_shift_mag])
+    leaf_log_fdr = np.log(np.clip(leaf_fdr, 1e-300, 1.0))
+    proj_mat = np.column_stack([leaf_score, leaf_log_fdr, leaf_shift_mag, leaf_sig.astype(np.float64)])
     cell_proj = project_leaf_values_streaming(Z, qm, proj_mat, device=device)
     cell_score = cell_proj[:, 0]
-    cell_fdr = cell_proj[:, 1]
+    cell_fdr = np.clip(np.exp(cell_proj[:, 1]), 0.0, 1.0)
     cell_shift_mag = cell_proj[:, 2]
     cell_sig = cell_fdr <= alpha
 
-    n_act = max(len(active_leaves), 1)
-    gene_p_raw = 2.0 * student_t.sf(np.abs(gene_best_t), df=np.maximum(gene_best_df, 2.0))
-    gene_pval = np.minimum(gene_p_raw * n_act, 1.0)
+    if len(gene_leaf_pvals) > 0:
+        P_mat = np.sort(np.vstack(gene_leaf_pvals), axis=0)
+        L_act = P_mat.shape[0]
+        ranks_l = np.arange(1, L_act + 1, dtype=np.float64)[:, None]
+        gene_pval = np.clip(np.min(P_mat * (L_act / ranks_l), axis=0), 0.0, 1.0)
+    else:
+        gene_pval = np.ones(G, dtype=np.float64)
     gene_fdr = weighted_bh_qvals(gene_pval)
 
     return IntrinsicShiftResult(

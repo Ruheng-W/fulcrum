@@ -310,3 +310,45 @@ def stage2_asymmetric_eb_gauge_batch(
     c_best = 0.5 * (a + b)
     _, pi0_best, post0_best = eval_c_vec(c_best, em_steps=n_em + 6)
     return c_best, pi0_best, post0_best
+
+
+def eb_posterior_mean_lfc(
+    beta_obs: np.ndarray,
+    se_obs: np.ndarray,
+    df: np.ndarray,
+    v_tilde: np.ndarray,
+) -> np.ndarray:
+    """
+    Exact continuous Empirical Bayes (James-Stein / normal-prior) logFC shrinkage:
+        beta_eb_m = (tau_eb^2 / (tau_eb^2 + se_m^2)) * beta_obs_m
+    where tau_eb^2 is estimated directly via v_tilde-weighted moment matching (trimmed of extreme
+    high-SE zero-count outliers via weighted median of max(beta^2 - se^2, 0)).
+    Zero new parameters: preserves well-supported effects (se << tau_eb) while smoothly taming
+    extreme noisy zero-count tissue-exclusive fold changes (se >> tau_eb)!
+    """
+    beta = np.asarray(beta_obs, dtype=np.float64)
+    se = np.maximum(np.asarray(se_obs, dtype=np.float64), 1e-6)
+    w = np.asarray(v_tilde, dtype=np.float64)
+    w = w / max(float(np.sum(w)), 1e-30)
+    if len(beta) <= 2:
+        return beta.copy()
+
+    # Robust v_tilde-weighted prior variance tau_eb^2 using well-supported leaves (se <= 2 * median(se))
+    se_med = max(float(np.median(se)), 1e-3)
+    good = se <= 2.0 * se_med
+    if np.sum(good) < 2:
+        good = np.ones(len(beta), dtype=bool)
+    wg = w[good]
+    wg = wg / max(float(np.sum(wg)), 1e-30)
+    # Use v_tilde-weighted 75th percentile of excess variance (or moment estimate capped cleanly against single outlier)
+    # Robust v_tilde-weighted quantile prior variance (using weighted 75th percentile of beta^2 / 1.3233,
+    # exact chi2_1 75th-percentile quantile, so zero-inflated outliers never blow up tau2 while sparse
+    # true shifts still retain full prior variance!)
+    b2_g = beta[good] ** 2
+    ord_g = np.argsort(b2_g)
+    cw_g = np.cumsum(wg[ord_g])
+    q75_idx = min(int(np.searchsorted(cw_g, 0.75 * cw_g[-1])), len(ord_g) - 1)
+    tau2_rob = max(float(b2_g[ord_g[q75_idx]]) / 1.3233037 - se_med * se_med, 0.0)
+    tau2 = max(tau2_rob, se_med * se_med)
+    shrink = tau2 / (tau2 + se * se)
+    return shrink * beta

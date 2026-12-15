@@ -1,13 +1,10 @@
 cff-version: 1.2.0
-message: "If you use this software in your research, please cite it as below."
-title: "Fulcrum: Continuous Manifold Differential Abundance and State-Shift Testing"
-type: software
-version: "0.2.0"
+message: "If you use Fulcrum in your research, please cite it as below."
+title: "Fulcrum: Parameter-Free Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference"
+version: "0.3.0"
 date-released: "2026-12-15"
 license: MIT
-repository-code: "https://github.com/openevidence/fulcrum"
-url: "https://github.com/openevidence/fulcrum"
 authors:
-  - family-names: Tarashansky
-    given-names: Alexander
-    affiliation: OpenEvidence
+  - family-names: "Tarashansky"
+    given-names: "Alexander"
+    affiliation: "OpenEvidence"

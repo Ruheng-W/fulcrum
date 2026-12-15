@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from .quantize import build_quantized_manifold, project_leaf_values_streaming
-from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
+from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets, eb_posterior_mean_lfc
 from .glmm import build_design_matrix, fit_null_only_batch, fit_pln_glmm_batch
 from .wfr import normal_bundle_macro_wfr_pullback
 from .calibration import run_exchangeable_da_inference
@@ -162,36 +162,41 @@ def fit_arrays(
         alpha=alpha, n_draws=n_draws, seed=seed,
     )
 
-    # 5. Exact Firth-Jeffreys non-linear logFC for accurate effect-size reporting
+    # 5. Exact Firth-Jeffreys non-linear logFC + closed-form Asymmetric EB posterior-mean shrinkage
+    #    (preserves well-supported fold changes while smoothly shrinking noisy zero-count leaves!)
     fit_firth = fit_pln_glmm_batch(
         qm.C_leaf, log_off, X, target_col, kappa=qm.kappa_leaf, shift_c=da_res["c_hat"]
     )
-    leaf_beta_firth = fit_firth.beta + da_res["c_hat"]
-    # Apply the exact same optimal SURE RKHS filter to the Firth logFC when SURE wins (bounded, zero linear blowup!)
+    leaf_beta_raw = fit_firth.beta + da_res["c_hat"]
+    leaf_beta_eb = eb_posterior_mean_lfc(leaf_beta_raw, fit_firth.se, fit_firth.df_total, v_tilde)
     if da_res["lam_sure"] > 0.0:
         filt_f = 1.0 / (1.0 + da_res["lam_sure"] * eigvals_L)
-        leaf_beta_firth_sm = eigvecs_L @ (filt_f * (eigvecs_L.T @ leaf_beta_firth))
-        leaf_beta_final = np.where(da_res["use_sure_obs"], leaf_beta_firth_sm, leaf_beta_firth)
+        leaf_beta_eb_sm = eigvecs_L @ (filt_f * (eigvecs_L.T @ leaf_beta_eb))
+        leaf_beta_final = np.where(da_res["use_sure_obs"], leaf_beta_eb_sm, leaf_beta_eb)
     else:
-        leaf_beta_final = leaf_beta_firth
+        leaf_beta_final = leaf_beta_eb
     leaf_lfc2 = leaf_beta_final / math.log(2.0)
     leaf_score = -np.log10(np.clip(da_res["leaf_pval"], 1e-300, 1.0))
+    leaf_log_fdr = np.log(np.clip(da_res["leaf_fdr"], 1e-300, 1.0))
+    leaf_sig_f = da_res["leaf_sig"].astype(np.float64)
 
-    # 6. Streaming continuous per-cell projection (scales to 10M+ cells without N x M materialization!)
+    # 6. Exact Bayes-posterior streaming continuous per-cell projection (scales to 10M+ cells!)
     proj_da = project_leaf_values_streaming(
-        Z_use, qm, np.column_stack([leaf_lfc2, da_res["leaf_fdr"], leaf_score]), device=device
+        Z_use, qm, np.column_stack([leaf_lfc2, leaf_log_fdr, leaf_score, leaf_sig_f]), device=device
     )
     da_lfc = proj_da[:, 0]
-    da_fdr = np.clip(proj_da[:, 1], 0.0, 1.0)
+    da_fdr = np.clip(np.exp(proj_da[:, 1]), 0.0, 1.0)
     da_score = proj_da[:, 2]
     da_sig = da_fdr <= alpha
 
     # 7. Optional simultaneous streaming CSR intrinsic transcriptional state-shift testing
     intr_res = None
     if test_intrinsic and X_expr is not None:
+        r_eff_states = float(np.sum(np.exp(-tau_comp * eigvals_L)))
         intr_res = test_intrinsic_state_shift(
             X_expr, Z_use, qm, X, target_col, batch_strata,
             alpha=alpha, n_draws=n_draws, seed=seed, device=device,
+            eff_n_states=r_eff_states,
         )
 
     return FulcrumResult(
@@ -260,7 +265,8 @@ def fit(
     obs_tmp["_fulcrum_sample_"] = sample_ids
     # Verify every obs column referenced in design is constant within each sample_key
     import re
-    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design))
+    patsy_reserved = {"C", "I", "Q", "bs", "cr", "cc", "te", "np", "log", "log1p", "sqrt", "standardize", "center", "Treatment", "Sum", "Helmert", "Diff", "Poly"}
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design)) - patsy_reserved
     design_obs_cols = [c for c in target.obs.columns if c in tokens]
     grp = obs_tmp.groupby("_fulcrum_sample_", observed=True)
     for col in design_obs_cols:

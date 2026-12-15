@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-sc"
-version = "0.2.0"
+version = "0.3.0"
 description = "Parameter-free continuous manifold differential abundance and transcriptional state-shift testing for single-cell genomics"
 readme = "README.md"
 license = "MIT"
@@ -27,8 +27,3 @@ dev = ["pytest>=7.4", "scikit-learn>=1.3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[project.urls]
-Homepage = "https://github.com/openevidence/fulcrum"
-Repository = "https://github.com/openevidence/fulcrum"
-Issues = "https://github.com/openevidence/fulcrum/issues"
