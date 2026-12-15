@@ -2,7 +2,7 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf)
 
-**Parameter-free continuous manifold differential abundance and transcriptional state-shift inference for single-cell genomics.**
+**Zero-tuning continuous manifold differential abundance and transcriptional state-shift inference for single-cell genomics.**
 
 https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 
