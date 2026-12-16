@@ -618,3 +618,88 @@ def test_small_paired_state_null_calibration():
             assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
             hits += int(r.state_sig.sum() > 0)
         assert hits <= 4, f"Paired {npairs}-pair null anti-conservative: {hits}/{n_seeds}"
+
+
+def test_behrens_fisher_unequal_variance_state_calibration():
+    """Verify Chung-Romano HC2-Welch studentization calibrates unbalanced unequal-variance state nulls."""
+    for nb, ns, with_age in [(9, 3, False), (9, 3, True), (8, 4, False), (8, 4, True)]:
+        hits = 0
+        n_seeds = 20
+        for s in range(n_seeds):
+            rg = np.random.default_rng(12000 + 100 * nb + 10 * int(with_age) + s)
+            D, n_cl, K, G = nb + ns, 4, 10, 50
+            cents = rg.normal(0, 1, (n_cl, K))
+            cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+            Xe, Xx, dl, cl, al = [], [], [], [], []
+            for d in range(D):
+                cond = 1 if d >= nb else 0
+                sd = 0.6 if cond == 1 else 0.4  # 1.5x donor SD in smaller group
+                nd = 120
+                ass = rg.choice(n_cl, nd)
+                age_d = float(rg.normal(0, 1))
+                deff = rg.normal(0, sd, (1, G))
+                Xe.append((cents[ass] + rg.normal(0, 1.0, (nd, K))).astype(np.float32))
+                Xx.append((deff + rg.normal(0, 0.3, (nd, G))).astype(np.float32))
+                dl.append(np.full(nd, f"D{d:02d}"))
+                cl.append(np.full(nd, "case" if cond else "ctrl"))
+                al.append(np.full(nd, age_d))
+            a = ad.AnnData(
+                X=np.vstack(Xx),
+                obs=pd.DataFrame({
+                    "donor": np.concatenate(dl),
+                    "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+                    "age": np.concatenate(al),
+                }),
+            )
+            a.obsm["X_pca"] = np.vstack(Xe)
+            des = "~ condition + age" if with_age else "~ condition"
+            r = fl.fit(a, design=des, sample_key="donor", contrast="condition", test_intrinsic=True, seed=s, device="cpu")
+            hits += int(r.state_sig.sum() > 0)
+        assert hits <= 4, f"Behrens-Fisher {nb}v{ns} (age={with_age}) anti-conservative: {hits}/{n_seeds}"
+
+
+def test_stratum_coupled_paired_wfr_alignment():
+    """Verify stratum-coupled LOO WFR pulls back paired per-donor embedding shifts while keeping state shift."""
+    rg = np.random.default_rng(77)
+    n_cl, K, G, n_pairs = 6, 16, 80, 8
+    cents = rg.normal(0, 1, (n_cl, K))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 10.0
+    dv = rg.normal(0, 1, K)
+    dv = dv / np.linalg.norm(dv) * 2.5
+    gbase = rg.normal(0, 0.3, (n_cl, G))
+    sh_g = np.zeros(G)
+    sh_g[:20] = 1.5
+    Xe, Xx, dl, cl, pl, ctl = [], [], [], [], [], []
+    for p in range(n_pairs):
+        # Donor-specific batch offset + paired condition shift on CT1
+        doff = rg.normal(0, 0.5, (1, K))
+        for cond in (0, 1):
+            nd = 400
+            ass = rg.choice(n_cl, nd)
+            e = cents[ass] + doff + rg.normal(0, 1.0, (nd, K))
+            x = gbase[ass] + rg.normal(0, 0.4, (nd, G))
+            if cond == 1:
+                e[ass == 1] += dv[None, :]
+                x[ass == 1] += sh_g[None, :]
+            Xe.append(e.astype(np.float32))
+            Xx.append(x.astype(np.float32))
+            dl.append(np.full(nd, f"P{p}_{cond}"))
+            cl.append(np.full(nd, "stim" if cond else "ctrl"))
+            pl.append(np.full(nd, f"P{p}"))
+            ctl.append(np.array([f"CT{k}" for k in ass]))
+    a = ad.AnnData(
+        X=np.vstack(Xx),
+        obs=pd.DataFrame({
+            "sample": np.concatenate(dl),
+            "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "stim"]),
+            "pair": pd.Categorical(np.concatenate(pl)),
+            "ct": np.concatenate(ctl),
+        }),
+    )
+    a.obsm["X_pca"] = np.vstack(Xe)
+    m1 = (a.obs["ct"] == "CT1").values
+    r_no = fl.fit(a, design="~ condition + pair", sample_key="sample", contrast="condition", align="none", test_intrinsic=False, seed=0, device="cpu", copy=True)
+    r_al = fl.fit(a, design="~ condition + pair", sample_key="sample", contrast="condition", align="auto", test_intrinsic=True, seed=0, device="cpu", copy=True)
+    assert r_no.da_sig[m1].mean() >= 0.70
+    assert r_al.da_sig[m1].mean() <= 0.05
+    assert r_al.state_sig[m1].mean() >= 0.90

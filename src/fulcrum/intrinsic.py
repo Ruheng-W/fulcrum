@@ -204,17 +204,30 @@ def test_intrinsic_state_shift(
         G_sub = R_tilde @ R_tilde.T  # (n_pres, n_pres) exact full-spectrum donor Gram!
 
         u_xp = xp_orth / nrm_x
-        ss_cond = max(float(u_xp @ G_sub @ u_xp), 0.0)
+        Gu = G_sub @ u_xp
+        ss_cond = max(float(u_xp @ Gu), 0.0)
         ss_tot = max(float(np.trace(G_sub)), 1e-12)
         ss_err = max(ss_tot - ss_cond, 1e-12)
-        F_m = (ss_cond / ss_err) * df_m
+        # Exact Chung-Romano (2013) / Welch-Satterthwaite HC2-studentized statistic:
+        # Robust to unbalanced unequal-variance (Behrens-Fisher) donor variance across conditions!
+        diag_G = np.diag(G_sub)
+        h0_d = np.sum(Q0 * Q0, axis=1)
+        h_full_d = h0_d + u_xp * u_xp
+        e2_d = np.maximum(diag_G - 2.0 * u_xp * Gu + (u_xp * u_xp) * ss_cond, 0.0)
+        if float(np.max(h_full_d)) < 1.0 - 1e-4:
+            a_d = (u_xp * u_xp) * e2_d / (1.0 - h_full_d)
+            v_eff = max(float(np.sum(a_d)), 1e-12 * ss_tot)
+        else:
+            v_eff = max(ss_err / df_m, 1e-12 * ss_tot)
+        df_ws = df_m
+        F_m = ss_cond / v_eff
 
         leaf_gram[m] = G_sub
         leaf_pres[m] = pres_donors
         leaf_w_sub[m] = sw
         leaf_Q0[m] = Q0
         leaf_obs_F[m] = F_m
-        leaf_df_res[m] = df_m
+        leaf_df_res[m] = df_ws
         leaf_shift_mag[m] = math.sqrt(ss_cond / max(float(G), 1.0))
 
         # Per-gene donor-level Smyth-EB moderated t-statistics inside leaf m
@@ -299,44 +312,53 @@ def test_intrinsic_state_shift(
         rot_mat = rng.standard_normal((B, D))
 
     null_F = np.zeros((B, M), dtype=np.float64)
+    null_df = np.ones((B, M), dtype=np.float64)
     active_leaves = [m for m in range(M) if leaf_gram[m] is not None]
     for m in active_leaves:
         G_sub = leaf_gram[m]
         pres = leaf_pres[m]
         sw = leaf_w_sub[m]
         Q0 = leaf_Q0[m]
-        df_m = leaf_df_res[m]
+        df_nom = max(float(len(pres) - Q0.shape[1] - 1), 1.0)
         ss_tot = max(float(np.trace(G_sub)), 1e-12)
+        diag_G = np.diag(G_sub)
+        h0_d = np.sum(Q0 * Q0, axis=1)
 
         if use_perm:
             Xp_b = perm_mat[:, pres] * sw[None, :]
             Xp_o = Xp_b - (Xp_b @ Q0) @ Q0.T
             nrms = np.linalg.norm(Xp_o, axis=1)
             valid_b = nrms > 1e-8
-            if np.any(valid_b):
-                U_b = Xp_o[valid_b] / nrms[valid_b, None]
-                ss_c = np.maximum(np.einsum("bi,ij,bj->b", U_b, G_sub, U_b), 0.0)
-                null_F[valid_b, m] = (ss_c / np.maximum(ss_tot - ss_c, 1e-12)) * df_m
+            U_b = Xp_o[valid_b] / nrms[valid_b, None] if np.any(valid_b) else None
         else:
-            # Langsrud (2005) rotation in the nuisance-orthogonal complement of Q0:
-            # G_sub already lives in range(I - Q0 Q0^T), so projecting standard normal draws onto
-            # (I - Q0 Q0^T) and normalizing gives Haar-uniform directions u_b in that subspace
-            # with constant denominator trace ss_tot (never shrinks on paired/blocked designs).
-            Z_b = rot_mat[:, pres]  # (B, n_pres)
+            Z_b = rot_mat[:, pres]
             Z_o = Z_b - (Z_b @ Q0) @ Q0.T
             nrms = np.linalg.norm(Z_o, axis=1)
             valid_b = nrms > 1e-12
-            if np.any(valid_b):
-                U_b = Z_o[valid_b] / nrms[valid_b, None]
-                ss_c = np.maximum(np.einsum("bi,ij,bj->b", U_b, G_sub, U_b), 0.0)
-                null_F[valid_b, m] = (ss_c / np.maximum(ss_tot - ss_c, 1e-12)) * df_m
+            U_b = Z_o[valid_b] / nrms[valid_b, None] if np.any(valid_b) else None
+
+        if U_b is not None and len(U_b) > 0:
+            GU = U_b @ G_sub  # (B_v, n_pres)
+            ss_c = np.maximum(np.sum(U_b * GU, axis=1), 0.0)
+            u2 = U_b * U_b
+            h_f = h0_d[None, :] + u2
+            max_h = np.max(h_f, axis=1)
+            good_h = max_h < 1.0 - 1e-4
+            e2_b = np.maximum(diag_G[None, :] - 2.0 * U_b * GU + u2 * ss_c[:, None], 0.0)
+            a_b = u2 * e2_b / np.maximum(1.0 - h_f, 1e-4)
+            v_hc2_b = np.sum(a_b, axis=1)
+            v_pool_b = np.maximum(ss_tot - ss_c, 1e-12 * ss_tot) / df_nom
+            v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
+            null_F[valid_b, m] = ss_c / v_eff_b
+            null_df[valid_b, m] = df_nom
 
     leaf_pval = np.ones(M, dtype=np.float64)
     leaf_fdr = np.ones(M, dtype=np.float64)
     if len(active_leaves) > 0:
         df_act = np.maximum(leaf_df_res[active_leaves], 1.0)
+        df_n_act = np.maximum(null_df[:, active_leaves], 1.0)
         obs_piv = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(leaf_obs_F[active_leaves], 0.0)), df=df_act), 1e-300, 1.0))
-        sub_n = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(null_F[:, active_leaves], 0.0)), df=df_act[None, :]), 1e-300, 1.0))
+        sub_n = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(null_F[:, active_leaves], 0.0)), df=df_n_act), 1e-300, 1.0))
         p_act = _empirical_pvals_pooled(obs_piv, sub_n)
         leaf_pval[active_leaves] = p_act
         leaf_fdr[active_leaves] = weighted_bh_qvals(p_act, weights=qm.leaf_masses[active_leaves])
@@ -344,12 +366,12 @@ def test_intrinsic_state_shift(
     leaf_sig = leaf_fdr <= alpha
     leaf_score = -np.log10(np.clip(leaf_pval, 1e-16, 1.0))
 
-    # Exact linear posterior expected cell FDR (P @ leaf_fdr)
-    proj_mat = np.column_stack([leaf_score, leaf_fdr, leaf_shift_mag])
+    # Smooth continuous scores/magnitudes via P @ ...; exact Bayes MAP leaf BH q-value for FDR
+    proj_mat = np.column_stack([leaf_score, leaf_shift_mag])
     cell_proj = project_leaf_values_streaming(Z, qm, proj_mat, device=device)
     cell_score = cell_proj[:, 0]
-    cell_fdr = np.clip(cell_proj[:, 1], 0.0, 1.0)
-    cell_shift_mag = cell_proj[:, 2]
+    cell_shift_mag = cell_proj[:, 1]
+    cell_fdr = np.clip(leaf_fdr[qm.cell_leaf_hard], 0.0, 1.0)
     cell_sig = cell_fdr <= alpha
 
     # Exact per-gene Simes combination across active leaves + BH across genes

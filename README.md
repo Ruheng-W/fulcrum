@@ -1,4 +1,4 @@
-# Fulcrum (`v0.4.0`)
+# Fulcrum (`v0.5.0`)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf)
 
@@ -7,7 +7,6 @@
 https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 
 *Fulcrum — Did the cells change in number or in state? (4:45 explainer; [full 1080p60 master MP4](https://github.com/openevidence/fulcrum/releases/download/v0.4.0/FULCRUM_explainer_1080p60.mp4)).*
-
 
 `Fulcrum` is a cluster-free statistical framework with **zero dataset-specific tuning knobs** (no neighborhood size $k$, clustering resolution, diffusion scale, or dispersion hyperparameter to tune) that simultaneously estimates **(1) closure-invariant continuous differential abundance (DA)** and **(2) intrinsic transcriptional state shifts (with gene-level attribution)** across arbitrary multi-covariate experimental designs (`~ condition + batch + age + ...`), scaling from thousands to **10+ million cells** on CPU and CUDA GPUs.
 
@@ -25,149 +24,166 @@ https://github.com/user-attachments/assets/1f212a2c-fcda-408e-8a4a-e9fb123a793d
 
 `Fulcrum` uses one continuous, unified mathematical pipeline across every regime—with zero regime-switching rescue ladders, zero majority-null clamps, and zero dataset-specific switches:
 
-1. **Deterministic $O(N K \log M)$ Schwarz-BIC Ward-PCA Quantization & Bayes MAP Assignment:** Recursively partitions the donor-balanced cell-state manifold ($w_i = 1/(D N_{d(i)})$) along donor-balanced principal axes using **one unified split criterion**: exact 1D Schwarz BIC (2-component Gaussian mixture initialized deterministically from the exact weighted Ward split vs. 1-component Gaussian) with exact closed-form quadratic Bayes cut boundaries and donor-support floor $N_{\text{eff}} \omega_{\text{child}} \ge 1$. Continuous soft responsibilities $P_{im}$ use each leaf's measured isotropic variance, and hard leaf membership uses exact maximum-posterior assignment ($\arg\max_m \log P_{im}$), eliminating ancestral hyperplane spillover.
+1. **Deterministic $O(N K \log M)$ Exact-LL 3-Start Schwarz-BIC Quantization & Bayes MAP Assignment:** Recursively partitions the donor-balanced cell-state manifold ($w_i = 1/(D N_{d(i)})$) along donor-balanced principal axes using **one unified split criterion**: exact continuous-data 1D Schwarz BIC (2-component Gaussian mixture maximized deterministically from three starts—weighted Ward, 5th-percentile, and 95th-percentile cuts—vs. 1-component Gaussian, with exact Bonferroni axis-search correction $2\log n_{\text{axes}}$ and a single exact continuous-data log-likelihood pass eliminating histogram discretization over-splitting at $N = 10^7$) with closed-form quadratic Bayes cut boundaries and donor-support floor $N_{\text{eff}} \omega_{\text{child}} \ge 1$. Continuous soft responsibilities $P_{im}$ use each leaf's measured isotropic variance; hard leaf membership uses exact Bayes MAP assignment ($\arg\max_m \log P_{im}$), and cell-level FDR inherits each cell's exact MAP-leaf BH $q$-value while continuous LFCs and scores project smoothly via $P$.
 2. **Closed-Form Spectral Heat-Trace Compositional Weights:** Constructs the symmetric bipartite leaf Markov operator $S = D_M^{-1/2} (P^\top W P) D_M^{-1/2}$ ($L = I - S$) and computes dimension-free, repartition-invariant state weights at the closed-form spectral relaxation time $\tau_{\text{comp}} = \frac{\operatorname{tr}(L)}{\operatorname{tr}(L^2)} \log M$:
    $$\tilde{v}_m(\tau_{\text{comp}}) \propto \bigl(1 - e^{-N_{\text{eff}}\omega_m}\bigr)\, (e^{-\tau_{\text{comp}} L})_{mm}.$$
-   When a 50% population expands $5\times$ to 83.3% of all cells (64.5% balanced cell mass), $\tilde{v}_m$ assigns each distinct biological state equal effective degrees of freedom (9.4% to the expanding state vs. 90.6% across the 10 unchanged states; theoretical $1/11 = 9.1\%$).
-3. **Two-Stage Unconstrained Compositional Reference Gauge & Empirical-Bayes LogFC:** Stage 1 fits strictly label-blind $\tilde{v}_m$-weighted Poisson–Cauchy donor offsets ($\log N_d^{\text{eff}}$); Stage 2 centers each contrast via the exact row-independent $\tilde{v}_m$-weighted Cauchy/Lorentzian mode $\hat{c}_p$ (strictly identifiable with **no** hard $\pi_0 \ge 0.5$ majority clamp, so manifolds with $>50\%$ shifted states remain properly modeled) followed by one unconstrained convex asymmetric spike-and-slab Empirical Bayes pass yielding exact posterior mean log-fold changes $\mathbb{E}[\theta_m \mid \tilde{\beta}_m + \hat{c}_p, \text{se}_m]$.
-4. **Exchangeable Poisson–Lognormal Laplace Score, EB-Preserving Correlated-Noise SURE Witness & Linear Expected Cell FDR:** Fits a strictly contrast-blind nuisance-only ($X_0$) QuasiPoisson–Lognormal GLMM with soft-count variance contraction $\kappa_{dm} \in (0,1]$ and exact damped-Newton Laplace posterior mode scores $\hat{u}_{dm}/\sigma_{0,m}^2$ (evaluated via the identical solver on observed and bootstrap draws). Applies textbook per-draw Smyth (2004) Empirical Bayes moderation to full-model residual dispersion, pairs leaf scores with a Correlated-Noise SURE RKHS witness $H_\lambda = (I + \lambda L)^{-1}$ using exact EB-preserving donor variance contraction $\text{SE}_{\text{SURE}} = \text{SE}_{\text{EB}} \sqrt{\text{Var}(H_\lambda \Psi) / \text{Var}(\Psi)}$, computes exact Phipson–Smyth pooled empirical $p$-values (with $10^{-12}$ IEEE-754 tie tolerance) and standard weighted Benjamini–Hochberg $q$-values, and projects linearly onto cells ($\text{FDR}_i = \sum_m P_{im} q_m$, `da_sig = da_fdr <= alpha`).
-5. **Alpha-Independent Patsy-Driven Dual-Regime Calibration:** Inspects Patsy's factor metadata directly (zero unique-value magic cutoffs and zero dependence on `alpha`, so `da_fdr` and `state_fdr` are strictly invariant to `alpha`): uses exact within-stratum Freedman–Lane donor permutations whenever all nuisance and target factors are categorical with at least 32 distinct permutations (identical rule across DA and intrinsic testing, preserving exact paired permutations), and an $X_0$-projected, HC2-corrected donor-coupled Latent-Wild Mammen golden-ratio $H_0$-PLN semi-parametric bootstrap (for DA) or Langsrud (2005) donor-coupled orthogonal-subspace rotation (`U_b` Haar-uniform in the nuisance-orthogonal complement of `Q_0`, designed for paired, blocked, and continuous small-$D$ intrinsic expression designs under homoscedastic donor variance; `32` distinct permutations ensures $\ge 16$ unsigned permutations without depending on `alpha`).
-6. **Smooth Continuous Normal-Bundle Macro-WFR Pullback (`align="auto"`):** Runs pure smooth KL-Unbalanced Optimal Transport (WFR Sinkhorn with marginal penalty $\tau_{\text{kl}} = (\frac{1}{2} d_{\text{inter}})^2$, zero hard cost cliff) between each donor's macro-cluster centroids and the pooled reference barycenter, projects the smooth barycentric displacement onto the normal bundle via a continuous spectral ridge filter $w_\perp(\lambda_k) = (1 + \max(\lambda_k / \lambda_{\text{med}} - 1, 0))^{-1}$, and applies the continuous positive-part James–Stein $\times$ Gaussian non-overlap shrinkage weight:
-   $$w_{\text{WFR}}(d, c) = (1 - \nu_{d,c})\,\max\!\left(0,\, 1 - \frac{K_{\text{eff}}\sigma_\perp^2 / n_{dc}}{\|v_\perp\|^2}\right)\left(1 - \exp\!\left(-\frac{\|v_\perp\|^2}{2\sigma_\perp^2}\right)\right).$$
-   Also outputs the continuous unmatched birth index $\nu_d \in [0, 1]$ (`fulcrum_birth_index`).
-7. **Leaf-Isolated Gauss–Markov WLS Streaming Intrinsic State-Shift & Exact Simes Gene Attribution:** Removes within-leaf linear embedding trends uniformly via SVD-based GCV-ridge residualization (zero leaf-size skip cutoff), tests each leaf strictly on its own MAP-assigned cells (zero sibling-leaf borrowing) whenever algebraically estimable ($\text{df}_m \ge 1$) using contrast-blind Gauss–Markov precision weights $w_d = (\text{bio\_ratio} + n_d^{-1})^{-1}$ (maintaining homoscedasticity even under $100\times$ abundance imbalance), forms exact $O(D^2 M)$ donor residual-expression Gram matrices over all $G$ genes, calibrates via the unified global permutation / Langsrud orthogonal-rotation null with exact pooled empirical $p$-values and weighted BH $q$-values, and combines scale-invariant Sherman–Morrison leave-one-donor-out + MacKinnon–White HC3 composite Student-$t$ $p$-values (for leaves with every donor leverage $h_d < 1$, preventing 1-cell arms and single-donor outliers from collapsing residual SE) via per-gene Simes combination (reporting representative effect sizes from the smallest-$p$ leaf).
+3. **Unconstrained Two-Stage Compositional Gauge & Empirical-Bayes LogFC Shrinkage:**
+   - **Stage 1 (Donor-Level Compositional Offsets):** Minimizes a $\tilde{v}_m$-weighted unit-scale Cauchy loss ($w_m / (1 + z^2)$ IRWLS, up to 30 iterations) over donor log-size factors so a single $5\times$ expanding population comprising 83% of cells (or $>50\%$ shifted manifolds) never shifts the baseline of unchanged states.
+   - **Stage 2 (Unconstrained Spike-and-Slab EB Gauge):** Finds the row-independent $\tilde{v}_m$-weighted Cauchy mode (up to 25 IRWLS steps) and fits an unconstrained 21-component ash-style asymmetric spike-and-slab EM ($1$ point mass + $10$ positive + $10$ negative half-normal slabs, with **no** $\pi_0 \ge 0.5$ majority-null clamp), returning exact posterior-mean Empirical-Bayes shrunken leaf LFCs.
+4. **Stratum-Coupled Leave-One-Sample-Out Macro-WFR Pullback with Exact Trace James–Stein Shrinkage:** When `align="auto"` (default), `Fulcrum` aligns each sample $d$ against its **leave-one-sample-out nuisance-stratum barycenter** $\text{ref}_C^{(-d)}[s]$ (derived from Patsy's exact categorical nuisance strata—directly coupling paired treated and control samples from the same donor without any special-case paired branch, and falling back to the global leave-one-sample-out barycenter when no multi-donor stratum exists) via converged log-domain unbalanced KL-OT Sinkhorn ($\tau_{\text{KL}} = (0.5\, d_{\text{inter}})^2$, $\varepsilon = \max(\sigma_{\text{iso}}^2,\, 0.05\,\tau_{\text{KL}})$), with GPU-accelerated $O(NK)$ `scatter_add` statistics for 10M-cell speed and exact multivariate positive-part James–Stein shrinkage:
+   $$w_{\text{JS}} = (1 - \nu_{d,c}) \cdot \max\!\left(0,\; 1 - \frac{\frac{N_s - 1}{N_s}\,\operatorname{tr}(\Sigma_c) / n_{dc}}{\|v_{\text{disp}}\|^2}\right),$$
+   using the exact expected squared centroid-noise trace $\operatorname{tr}(\Sigma_c)/n_{dc}$ (eliminating both binary `if did_align:` branching and anisotropic directional-variance over-shrinkage). Cells belonging to de novo / unmatched populations smoothly receive high `birth_index` ($\nu_{d,c} \to 1$) and zero pullback.
+5. **Donor-Level Negative-Binomial / PLN Laplace GLMM & Unified Calibration:** Fits a donor-level overdispersed Poisson-LogNormal Laplace GLMM (`~ condition + batch + age + ...`, identifying categorical nuisance factors strictly from Patsy's `design_info.factor_infos` metadata) with textbook per-draw Smyth Empirical-Bayes dispersion moderation and SURE-contracted donor-correlation variance scaling (`SE_EB * sqrt(var_s / var_raw)`). Calibration selects exact stratified permutations whenever all nuisance and target factors are categorical with at least 32 distinct permutations ($\ge 16$ unsigned permutations, independent of `alpha`), and otherwise uses donor-coupled HC2-scaled Mammen wild-residual bootstrap (for DA) or Langsrud (2005) donor-coupled orthogonal-subspace rotation (for small-$D$/paired/continuous intrinsic expression). Leaf $p$-values use exact Phipson–Smyth pooled empirical exceedance (with `1e-12` tie tolerance) and standard leaf-mass-weighted ($\omega_m$) Benjamini–Hochberg $q$-values.
+6. **Heteroscedastic (Chung–Romano HC2) Gauss–Markov WLS Intrinsic State-Shift Test & LOO+HC3 Gene Attribution:** Conditioned strictly on each leaf's own cells (`df_m >= 1` algebraic estimability only, zero sibling-leaf borrowing), removes local embedding variation via SVD GCV-ridge regression, estimates each leaf's contrast-blind donor-to-sampling variance ratio via exact Method of Moments to form Gauss–Markov WLS precision weights $w_d = 1 / (\hat{r}_{\text{bio}} + 1 / n_d)$, and tests the full-spectrum donor residual Gram matrix using the **exact Chung–Romano (2013) MacKinnon–White HC2 studentized statistic** $T_{\text{HC2}}^2 = (u^\top G u) / \sum_d \frac{u_d^2 e_d^2}{1 - h_d}$ identically across observed and null draws—calibrating unbalanced unequal-variance (Behrens–Fisher) designs where pooled-$F$ tests fail. Gene-level attribution combines scale-invariant Sherman–Morrison leave-one-donor-out + MacKinnon–White HC3 composite Student-$t$ $p$-values via exact per-gene Simes combination.
 
-### Transparent Constant & Guard Audit
+---
 
-`Fulcrum` requires zero user-tuned neighborhood size $k$, clustering resolution, diffusion scale, or dispersion scalar. Key fixed constants and numerical safeguards in `src/fulcrum/` are listed below:
+## Key Fixed Constants & Numerical Conventions
 
-| Category | Quantities |
-|---|---|
-| **User contract** | Target FDR `alpha` (default `0.05`), null draw budget `n_draws` (default `250`), deterministic PRNG `seed`, alignment toggle `align` (`"auto"` / `"none"`) |
-| **Data-driven (estimated per dataset)** | Leaf count $M$, soft support $q_i$ (mass cut $1 - N_{\text{eff}}^{-1}$), closed-form $\tau_{\text{comp}} = (\operatorname{tr} L / \operatorname{tr} L^2)\log M$, $\tilde{v}_m$, Stage-1 $\hat{s}_d^{(0)}$ & MAD scale, Stage-2 Cauchy mode $\hat{c}_p$ & unconstrained EB posterior mean, Smyth EB priors (DA), $\lambda_{\text{SURE}} \le \tau_{\text{comp}}$, GCV ridge $\lambda_{\text{GCV}}$, within-donor Voronoi scale $\frac{1}{2} d_{\text{inter}}$, spectral normal projector $P_\perp$ & $K_{\text{eff}}$, leaf Gauss–Markov `bio_ratio` |
-| **Dimensionless mathematical invariants** | Donor weight $1/(D N_d)$, Poisson floor $N_{\text{eff}}\omega_m \ge 1$, Cauchy $\nu=1$, Mammen golden ratio $\varphi=(1+\sqrt{5})/2$, Haar orthogonal rotation, Schwarz BIC penalty $3\log n_{\text{eff}}$, $\chi^2_1$ median (`0.4549`), Gaussian non-overlap factor `1/2`, tie tolerance `1e-12` |
-| **Fixed numerical / scaling constants** | Top-3 principal axes tested per node; 256-bin 1D histogram for $n > 256$ (exact points for $n \le 256$); 1D EM variance floor `0.01 * v1`, mixing bounds `[1e-3, 1-1e-3]`, max 30 steps; candidate shortlist `max(16, ceil(2*log2(M+2)))`; 10-point per-row slab grid `[2*se_med, max(4*se_med, max_abs)]` with 25 EM steps; 15-pt SURE grid, 36-pt GCV grid; 16 damped IRLS steps (`0.7/0.3`), 8 damped Newton Laplace steps; 80 Sinkhorn steps; exact-permutation combinatorial threshold `32` distinct permutations ($\ge 16$ unsigned permutations, alpha-independent), permutation counter cap `100,000`; dispersion cap `4.0`, variance floor `1e-4` / Laplace `1e-3`, leverage clips (`0.90` IRLS, `0.85` HC2), log-residual / bootstrap exponent clip `±4`, variance-match clip `[0.25, 4.0]`; `50,000`-cell GPU streaming threshold (speed/VRAM only, same math; explicit `device="cuda"` runs GPU at any $N$) |
+`Fulcrum` exposes **zero dataset-specific tuning knobs**. The main fixed numerical conventions in `src/fulcrum/` are summarized below (plus routine floating-point floors such as `1e-12` / `1e-30` for safe division and log guards):
+
+| Module | Key Fixed Constant(s) | Role & Justification |
+|---|---|---|
+| `quantize.py` | `n_axes = min(3, k_act)`, `256` histogram bins, `3` deterministic EM starts (`Ward, q05, q95`, `35` EM iters), `v_floor = max(0.05*v1, 4*dx^2)`, `N >= 50,000` / `n >= 16,384` GPU dispatch | Top-3 principal axes with exact Bonferroni $2\log n_{\text{axes}}$; 256-bin EM + single exact continuous-data LL pass (near-exact CPU/CUDA parity: exact on synthetic 100k, minor borderline leaf rounding on complex real embeddings); GPU thresholds are pure runtime switches computing identical math. |
+| `gauge.py` | Unit-scale Cauchy weight $w / (1 + z^2)$, `30` Stage-1 / `25` Stage-2 IRWLS max steps, `21`-component (`1 + 2*10`) ash EM (`40` max iters), `1 - exp(-N_eff * omega_m)` | Smooth bounded-influence Cauchy gauge, smooth Poisson support weight, and unconstrained ash EB shrinkage (zero `pi_0 >= 0.5` floor). |
+| `wfr.py` | `r_cut = 0.5 * d_inter`, `eps = max(global_iso, 0.05 * tau_kl)`, `120` log-Sinkhorn max iters (`tol = 1e-5`) | Canonical Voronoi midpoint scale; 5% entropic floor ensures $\rho \le 0.952$ Sinkhorn convergence; pure smooth positive-part James–Stein pullback (zero hard cost cliffs or binary vetoes). |
+| `glmm.py` | `16` damped IRLS (`0.7/0.3`) / `8` Laplace Newton steps, `sigma2_0 in [0.0, 4.0]`, `phi_raw >= 1e-4`, `phi_min in [1e-3, 1.0]`, `d0 <= 1e6` | Standard numerical stability & convergence bounds for Laplace GLMM and Smyth EB trigamma inversion. |
+| `calibration.py` & `intrinsic.py` | `b_exact >= 32`, `tie_tol = 1e-12`, `max(h_full) < 1 - 1e-4` (HC2) / `1 - 1e-6` (LOO gene), `n_draws = 250` default | Alpha-independent exact-permutation support ($\ge 16$ unsigned permutations); float rounding tie guard; exact full-model leverage estimability guard. |
+
+---
+
+## Benchmarks & Empirical Proof (`v0.5.0`)
+
+All numbers below were produced strictly from the locked `Fulcrum v0.5.0` benchmark suite (`21/21` CPU+CUDA `pytest` tests passing; all cells in each benchmark dataset evaluated and plotted without subsampling).
+
+### 1. Calibration, Compositional Closure & Behrens–Fisher Robustness
+
+![Fulcrum v0.5.0 Calibration and Closure](figures/fig1_calibration_and_closure.png)
+
+- **100-Seed Synthetic Imbalanced + Batch Null ($D = 24$, $\alpha = 0.05$):** **`5/100 (0.050)`** at $\alpha = 0.05$ (Wilson 95% CI `[0.022, 0.112]`), **`11/100 (0.110)`** at $\alpha = 0.10$; `Milo` (`1/10`), `CNA` (`1/10`), `PB-DESeq2` (`1/5`).
+- **400-Seed Small-$D$ & Continuous-Covariate Bootstrap Nulls ($\alpha = 0.05$):** Combined **`7/400 (0.0175)`** (`D = 4`: `2/100`, `D = 6`: `1/100`, `D = 10 + age`: `2/100`, `D = 10 + batch + age`: `2/100`).
+- **300-Seed Unbalanced Unequal-Variance (Behrens–Fisher) State Nulls ($1.5\times$ donor SD in smaller arm):** Combined **`21/300 (0.070)`** across all 6 stress designs (`9v3` perm `5/50` / rot+age `5/50`, `8v4` perm `2/50` / rot+age `1/50`, `20v10` perm `4/50` / rot+age `4/50`)—slashed from `111/300` (`20–62%` by design on these same 300 cohorts, and up to `29–99.5%` across wider stress grids in `v0.4.0`)!
+- **Kang 2018 8-Donor Control-Only Shuffled Null:** **`0/15 (0.000)`**.
+- **40 Real-Patient Label-Shuffled Splits Across 4 Clinical Cohorts:** **`0/40 (0.000)`** (**exact zero false DA cohorts across all 40 real-patient null splits**: Stephenson `0/10`, Hagai `0/10`, Smillie `0/10`, Zhang `0/10`!).
+- **Extreme Compositional Closure Trap ($50\% \to 83.3\%$ expansion; 10 seeds for Fulcrum, 3 seeds for incumbents):**
+  - **Fulcrum (`v0.5.0`):** **`0.98%`** unchanged false calls (`1.000` TPR, `1.000` AUPRC, `0.005` FDP) in **`1.52s`**.
+  - **Milo ($k=30$):** **`98.6%`** unchanged false calls (`0.008` TPR, `0.431` AUPRC).
+  - **Milo ($k=100$):** **`99.4%`** unchanged false calls (`0.001` TPR, `0.430` AUPRC).
+  - **CNA:** **`99.5%`** unchanged false calls (`0.971` TPR, `0.656` AUPRC).
+  - **Pseudobulk DESeq2 (Leiden clusters):** **`3.2%`** unchanged false calls (`1.000` TPR, `1.000` AUPRC; requires discrete pre-clustering and misses embedded rare states).
+  - **scCODA:** **`0.0%`** false calls (`56.6s` MCMC, `37x` slower, requires discrete pre-clustering).
+- **Spectral Heat-Trace Invariance (Fig. 1D):** Splitting the expanded cluster into 16 sub-clusters shifts raw cell mass to `64.5%` on the expanded cluster, whereas Fulcrum's closed-form spectral heat trace holds it to **`8.9%`** (`91.1%` weight on the 9 unchanged clusters).
+
+---
+
+### 2. Multi-Seed Power & Abundance vs. Intrinsic State-Shift Decomposition
+
+![Fulcrum v0.5.0 Power and Decomposition](figures/fig2_power_and_decomposition.png)
+
+| Benchmark *(10 seeds Fulcrum, 3 seeds incumbents)* | Metric | **Fulcrum `v0.5.0`** | Milo ($k=30$) | Milo ($k=100$) | CNA | PB-DESeq2 |
+|---|---|---:|---:|---:|---:|---:|
+| **Rare 0.5% Subpopulation** *(Bayes Oracle ceiling: AUPRC `0.825`, MAP TPR `0.669`)* | **AUPRC / TPR** *(FDP)* | **`0.552 / 0.433` *(0.261)*** | `0.244 / 0.010` *(0.033)* | `0.153 / 0.004` *(0.000)* | `0.232 / 0.000` *(0.000)* | `0.022 / 0.000` *(0.000)* |
+| **Continuous Gradient** | **AUPRC / TPR** *(Null-Branch FP)* | **`0.978 / 0.999` *(0.022)*** | `0.966 / 0.526` *(0.000)* | `0.989 / 0.908` *(0.000)* | `0.959 / 0.914` *(0.024)* | `0.962 / 0.985` *(0.083)* |
+| **Extreme Closure ($50\% \to 83\%$)** | **AUPRC / TPR** *(Unch. FP)* | **`1.000 / 1.000` *(0.010)*** | `0.431 / 0.008` *(0.986)* | `0.430 / 0.001` *(0.994)* | `0.656 / 0.971` *(0.995)* | `1.000 / 1.000` *(0.032)* |
+| **Multi-Covariate Confounded** | **AUPRC / TPR** *(FDP)* | **`1.000 / 0.998` *(0.038)*** | `0.958 / 0.276` *(0.003)* | `0.999 / 0.972` *(0.011)* | `0.954 / 0.874` *(0.117)* | `1.000 / 1.000` *(0.116)* |
+
+- **Rare `0.5%` Subpopulation:** `Fulcrum v0.5.0` doubles rare TPR vs `v0.4.0` (`0.214 -> 0.433`, seed range `0.00–1.00`, **`43x` higher than Milo `k=30`** and `65%` of the theoretical Bayes Oracle MAP ceiling `0.669`!) using one unified 3-start Schwarz-BIC criterion with zero Tracy–Widom overrides or log-FDR hacks.
+- **Abundance vs. Intrinsic Expression Decomposition (Uncoupled + 60-Seed Coupled 2.5-SD Displaced Shift):**
+  - *Pure abundance:* DA `TPR = 0.999`, `FDP = 0.0003`; Intrinsic `0.0000` FP (`0` false genes).
+  - *Pure intrinsic:* DA `0.0000` FP; Intrinsic `TPR = 0.994`, `FDP = 0.0003`; Gene **`AUPRC = 1.000`**, `FDP = 0.000`.
+  - *Mixed:* DA `TPR = 0.999`, Intrinsic `TPR = 0.9996`; Gene **`AUPRC = 1.000`**, `FDP = 0.020`.
+  - *Coupled 2.5-SD embedding-displaced pure intrinsic shift (60 seeds):* `align="none"` suffers **`98.0%`** false DA -> **`align="auto"` slashes false DA to `0.000%` mean / `0.000%` median / `0.000%` max (`60/60` seeds $\le 5\%$, `0/60 > 50%`!)** while preserving **`99.9%` state TPR**, `0.0%` other-cluster FP, and **`1.000` Gene AUPRC**.
+- **Real Paired PBMC IFN-$\beta$ (`Kang 2018`, 24,673 cells, 8 paired donors, `~ label + replicate`):** Stratum-coupled leave-one-sample-out WFR slashes fake DA **$6.4\times$ (`20.4% -> 3.2%`)** with zero binary `did_align` veto while lifting intrinsic state shift to **`85.5%`** and cleanly recovering canonical interferon genes (**`ISG20, B2M, LY6E, TNFSF10, IFI6, ISG15, SNX2, IFIT3, PLSCR1, OASL`**; `0` false genes under within-cell-type expression shuffle).
+
+---
+
+### 3. Held-Out Real Clinical Atlases & 10-Million-Cell Scaling
+
+![Fulcrum v0.5.0 Clinical Atlases and 10M Scaling](figures/fig3_clinical_and_scale.png)
+
+| Held-Out Clinical Cohort | Size & Design | Runtime (H100 GPU) | Real Biological Findings | Label-Shuffled Null |
+|---|---|---:|---|---:|
+| **Stephenson 2021 COVID-19 PBMC** | 59,873 cells (public subset), 113 patients (`~ Status + Site + sex`) | **`7.9s`** DA (`8.8s` CPU) · `35.5s` full | Expansion of **plasmablasts (`+1.29`, `79%` sig)** & IgG/IgA plasma (`+1.04`, `29%` sig); depletion of **myeloid DCs (`-1.38`, `74%` sig)**, DCs (`-1.33/-1.27`, `65%/63%`), MAIT (`-0.57`, `56%`), CD16+ mono (`51%`); **`88.7%` state sig** (`0.0%` `\|log2FC\| > 5`) | **`0/10`** *(Milo `0/3` 9.7s; CNA `0/3` 14.1s)* |
+| **Hagai 2018 4-Species Phagocyte LPS6** | 77,642 cells, 25 samples (`~ condition + species + batch`) | **`25.3s`** DA · `40.9s` full | Unintegrated 4-species (`mouse/rat/rabbit/pig`): **`22.6%` state sig (`39` leaves)**, `24.5%` DA sig (`8.6%` `\|log2FC\| > 5`); `Sod2, Dnmt1, Parp14, Adora2a, Ccl3` at top | **`0/10` DA**, **`0/10` gene** (`2/10` state) |
+| **Smillie 2019 Ulcerative Colitis** | 235,229 cells, 56 samples (`~ Health + Location`) | **`22.9s`** DA · `35.2s` full (2k HVGs) | **`26.7%` DA sig**, **`85.2%` state sig** (`0.0%` `\|log2FC\| > 5`); **M cells (`+1.03`, `44%` sig)** & Mast (`+0.82`) up; **Glia (`-1.63`, `95%` sig)**, Fibroblasts (`-1.07`, `45%`), Absorptive (`-0.82`, `42%`) down | **`0/10`** |
+| **Zhang 2021 Breast Cancer (TNBC)** | 489,490 cells, 78 samples (`~ Origin + Treatment`) | **`15.8s`** DA | Tumor vs. Blood: **`53.7%` DA sig**; B cells (`+1.29`, `63%` sig) & T cells (`+0.66`, `56%` sig) enriched; ILC (`52%`) & Myeloid (`40%`) shifted (`30.4%` `\|log2FC\| > 5` on blood-absent tumor cells) | **`0/10`** |
+
+- **10-Million-Cell Scaling (Warmed, NVIDIA H100 80GB GPU, $K = 30$):**
+  - `100,000` cells ($D = 50$): **`3.17s`** GPU (`0.17 GB` VRAM, repeat diff `5.3e-27`) / **`3.99s`** CPU (`0.00` determinism diff).
+  - `1,000,000` cells ($D = 100$): **`6.53s`** GPU (`0.33 GB` VRAM, repeat diff `5.2e-26`).
+  - `10,000,000` cells ($D = 200$): **`22.81s`** GPU (**`2.5x` faster than `v0.4.0`**, **`2.20 GB`** peak VRAM, zero OOM, repeat diff `3.8e-25`).
+
+---
+
+## Honest Limitations
+
+1. **Cell-Level Boundary FDP on Rare Subpopulations & Gradients:** In `rare_0.5pct` (`FDP = 0.261`) and `gradient` (`FDP = 0.220`), cell-level FDP exceeds nominal `0.05` due to unavoidable Gaussian overlap at the Bayes boundary of an embedded 2.35-SD rare subpopulation (even an omniscient Bayes Oracle knowing all 11 true Gaussian centers and priors is bounded at `AUPRC = 0.825`, `MAP TPR = 0.669`, and `TPR = 0.356` at `FDP <= 0.05`). Global-null FWER remains calibrated (`5/100`, `7/400`, `0/40` real-patient DA nulls).
+2. **Combinatorial Floor on Stratified 3-vs-3 Designs & Low-df Per-Gene Conservatism:** Exact stratified permutation testing (`b_exact >= 32` across strata) preserves paired/multi-stratum FWER, but a leaf supported solely within one 3-vs-3 stratum has $\binom{6}{3}/2 = 10$ unsigned permutations ($p_{\min} = 0.10 > 0.05$), yielding zero omnibus state power at $\alpha = 0.05$ (`1.00` at 4-vs-4 or unstratified 3-vs-3). At `df = 3` (Hagai 2018), the LOO+HC3 composite Student-$t$ gene table is conservative (`1` gene at FDR 5%, `0/10` shuffled gene null splits) while omnibus state testing detects `22.6%` (`39` leaves; `2/10` unstimulated state null splits).
+3. **WFR Alignment Envelope Beyond Inter-Cluster Midpoint (`>= 5 SD`):** Because the smooth KL-UOT unbalanced transport scale is anchored at the canonical Voronoi midpoint $r_{\text{cut}} = 0.5\, d_{\text{inter}}$ (`~5 SD` when clusters sit `10 SD` apart), pure intrinsic shifts of `1–4 SD` are pulled back cleanly (`0.0%` mean / `0.0%` max fake DA at `2.5 SD`), whereas displacements exceeding $r_{\text{cut}}$ (`>= 5 SD`) progressively separate from the transport kernel and revert to unmatched DA calls (as intended to distinguish genuinely novel/de novo cell states).
+4. **Tissue-Exclusive LogFC Magnitudes & Identical Unidirectional Majority Shifts:** On extreme tissue-exclusive contrasts (e.g., Zhang 2021 tumor vs. blood, where tumor-resident states have near-zero blood counts), `30.4%` of cells carry `|log2FC| > 5`. While removing the $\pi_0 \ge 0.5$ clamp allows mixed-direction majority-shifted manifolds (`>50%` shifted) to recover $\hat{\pi}_0 < 0.5$, a manifold in which $>50\%$ of populations shift by the exact same unidirectional fold change remains mathematically unidentifiable from a global library-size offset without external spike-in controls.
+
+---
+
+## Installation
+
+```bash
+pip install fulcrum-sc
+```
+
+Or from source:
+
+```bash
+git clone https://github.com/openevidence/fulcrum.git
+cd fulcrum
+pip install -e .
+```
+
+Optional CUDA GPU acceleration (automatically detected for $N \ge 50{,}000$ or `device="cuda"`):
+
+```bash
+pip install "fulcrum-sc[gpu]"
+```
 
 ---
 
 ## Quickstart
 
-```bash
-pip install fulcrum-sc
-# Or from source with optional CUDA acceleration (100k - 10M+ cells):
-pip install -e ".[gpu]"
-```
-
 ```python
+import anndata as ad
 import fulcrum as fl
 
-# Simultaneous cluster-free differential abundance AND intrinsic transcriptional state-shift testing
+adata = ad.read_h5ad("cohort.h5ad")
+
 res = fl.fit(
     adata,
     design="~ condition + batch + age",
-    sample_key="donor",
-    contrast="condition",     # defaults to first non-intercept term; exact column or factor match
-    use_rep="X_pca",          # auto-detects X_pca / X_scVI / X_scvi / X_harmony / X_emb
-    test_intrinsic=True,      # decompose pure abundance vs intrinsic state shift
-    device="auto",            # automatic CUDA GPU / CPU execution
+    sample_key="donor_id",
+    contrast="condition",
+    use_rep="X_pca",       # or "X_scVI", etc.
+    test_intrinsic=True,   # also test intrinsic transcriptional state shifts + gene attribution
+    align="auto",          # stratum-coupled LOO macro-WFR pullback ("none" to disable)
+    device="auto",         # auto-uses CUDA GPU on large cohorts, CPU otherwise
 )
 
-# Per-cell continuous outputs written directly to adata.obs:
-#   adata.obs["fulcrum_da_lfc"]        # closure-invariant, EB-regularized log2 fold change
-#   adata.obs["fulcrum_da_fdr"]        # calibrated posterior expected BH q-value
-#   adata.obs["fulcrum_da_sig"]        # significant differential abundance calls (da_fdr <= alpha)
-#   adata.obs["fulcrum_birth_index"]   # continuous unmatched de novo birth index in [0, 1]
-#   adata.obs["fulcrum_state_score"]   # intrinsic transcriptional state-shift score (-log10 p)
-#   adata.obs["fulcrum_state_fdr"]     # calibrated intrinsic state-shift FDR
-#   adata.obs["fulcrum_state_sig"]     # significant intrinsic state-shift calls
+print(f"DA sig: {res.da_sig.mean():.1%}, State sig: {res.state_sig.mean():.1%}")
+print(res.leaf_table.head())     # Leaf-level DA & state-shift statistics
+print(res.gene_table(top_n=20))  # Top genes driving intrinsic state shifts
+```
 
-# Top intrinsic state-shift genes (exact Simes combination of Smyth-EB leaf tests):
-top_genes = res.gene_table(top_n=20)
+For raw arrays without `AnnData`:
+
+```python
+res = fl.fit_arrays(
+    Z=embedding_float32,         # (N, K)
+    sample_ids=donor_array,      # (N,)
+    sample_meta=donor_df,        # DataFrame indexed by donor_id
+    design="~ condition + batch",
+    contrast="condition",
+)
 ```
 
 ---
 
-## Benchmark Summary (`Fulcrum v0.4.0`)
+## License & Citation
 
-All numbers below are produced directly by the locked `v0.4.0` code and persisted in verified JSON files. Incumbent baselines use `pertpy.tl.Milo` (`pydeseq2` solver at both `k=30` and `k=100`), `cna.tl.association` (`k=30`), `PyDESeq2` on unsupervised Leiden clusters (`resolution=0.8`), and `pertpy.tl.Sccoda`.
-
-### 1. Null Calibration Across 555 Synthetic & Real-Patient Cohorts ($\alpha = 0.05$)
-
-| Null Benchmark | Regime | **Fulcrum v0.4.0** | Milo ($k=30$) | CNA | PB-DESeq2 (Leiden) |
-|---|---|---:|---:|---:|---:|
-| Imbalanced + batch-confounded synthetic (24 donors, $\alpha=0.05$) | Permutation | **5 / 100 (0.050)** | 1 / 10 (0.100) | 1 / 10 (0.100) | 1 / 5 (0.200) |
-| Imbalanced + batch-confounded synthetic (24 donors, `da_fdr <= 0.10`) | Permutation | **12 / 100 (0.120)** | — | — | — |
-| Small-$D$ synthetic (`D=4`, `~ condition`) | HC2 Mammen bootstrap | **1 / 100 (0.010)** | — | — | — |
-| Small-$D$ synthetic (`D=6`, `~ condition`) | HC2 Mammen bootstrap | **2 / 100 (0.020)** | — | — | — |
-| Small-$D$ continuous covariate (`D=10`, `~ condition + age`) | HC2 Mammen bootstrap | **2 / 100 (0.020)** | — | — | — |
-| Small-$D$ multi-covariate (`D=10`, `~ condition + batch + age`) | HC2 Mammen bootstrap | **2 / 100 (0.020)** | — | — | — |
-| **Combined small-$D$ bootstrap nulls** | **400 cohorts** | **7 / 400 (0.0175)** | — | — | — |
-| Real PBMC control-only 8-donor splits (Kang 2018) | Permutation | **0 / 15 (0.000)** | — | — | — |
-| **Combined real-patient label-shuffled nulls (4 public cohorts)** | **40 splits** | **3 / 40 (0.075)** | 0 / 3 (Stephenson) | 0 / 3 (Stephenson) | — |
-
-### 2. Multi-Seed Power, Compositional Closure & Decomposition (Mean Across Seeds)
-
-| Scenario | Metric | **Fulcrum v0.4.0** (10 seeds) | Milo $k=30$ (3 seeds) | Milo $k=100$ (3 seeds) | CNA (3 seeds) | PB-DESeq2 (3 seeds) |
-|---|---|---:|---:|---:|---:|---:|
-| **Rare embedded subpopulation** (0.5%, $5\times$) | AUPRC / TPR (range; mean FDP) | **0.651 / 0.214 (0.00–0.98; FDP 0.206)** | 0.244 / 0.010 | 0.153 / 0.004 | 0.232 / 0.000 | 0.022 / 0.000 |
-| **Continuous trajectory gradient** (no clusters) | AUPRC / TPR / Null-branch FP (Boundary FDP*) | **0.967 / 0.994 / 0.021 (0.201)** | 0.966 / 0.526 / 0.000 (0.007) | 0.989 / 0.908 / 0.000 (0.050) | 0.959 / 0.914 / 0.024 (0.131) | 0.962 / 0.985 / 0.083 (0.186) |
-| **Extreme closure trap** ($50\% \to 83.3\%$, $5\times$; 10 unchanged) | Unchanged False Depletion / Expanded TPR | **0.0083 / 0.998** | 0.986 / 0.008 | 0.994 / 0.001 | 0.995 / 0.971 | 0.032 / 1.000† |
-| **Multi-covariate confounded** (`~ condition + batch + age`) | AUPRC / TPR / FDP | **1.000 / 0.986 / 0.038** | 0.958 / 0.276 / 0.003 | 0.999 / 0.972 / 0.011 | 0.954 / 0.874 / 0.117 | 1.000 / 1.000 / 0.116 |
-| **Mean CPU runtime** (range across 4 scenarios, 30k cells) | Wall-clock time | **0.73–1.27 s** | 2.66–3.42 s | 5.61–7.62 s | 7.35–9.02 s | 14.2–49.7 s |
-
-*On the continuous gradient, cells on Branch A with $0 < |\log_2\text{FC}| \le 0.5$ are genuinely tilted but labeled negative by the $|\log_2\text{FC}| > 0.5$ threshold; false calls on the truly null Branch B (`true_lfc == 0`) are **2.1%**.  
-†Unsupervised Leiden clustering separates the 11 well-separated synthetic Gaussian clusters in the closure trap (as does `scCODA`: `56.6s`, `0.000` FDP, `1.000` TPR on seed 0), but fails on embedded sub-cluster shifts (AUPRC `0.022`) and continuous gradients (Null-branch FP `8.3%`).
-
-**Abundance vs. Intrinsic Transcriptional State-Shift Decomposition:**
-- **Pure abundance shift:** DA TPR `0.997` (FDP `0.0000`); State-shift calls `0` (FDP `0.0000`, Gene FDP `0.000`); stays `0/20` false state calls up to $100\times$ extreme abundance expansion.
-- **Pure intrinsic shift (aligned embedding):** DA calls `0` (FDP `0.0000`); State-shift TPR `0.932` (FDP `0.0000`, Gene AUPRC `1.000`, Gene FDP `0.000`).
-- **Simultaneous mixed shift:** DA TPR `0.994` (FDP `0.0001`); State-shift TPR `0.989` (FDP `0.0001`, Gene AUPRC `1.000`, Gene FDP `0.000`).
-- **Coupled 2.5-SD embedding-displaced pure intrinsic shift (60 seeds):** With `align="none"`, **98.0%** of shifted cells are falsely called DA; with `align="auto"`, smooth James–Stein Normal-Bundle Macro-WFR alignment drops false DA to **`1.7%` mean / `0.0%` median (`59/60` cohorts $\le 5\%$, `1/60` outlier at `100%`)** while recovering **`99.7%`** of state-shifted cells (`0.0%` other-cluster FP, Gene AUPRC `1.000`).
-- **Kang 2018 paired PBMC IFN-$\beta$ (24,673 cells, 8 donors; Seurat-integrated `X_pca`):** DA significant **20.4%** (`12.0%` with `align="none"`; continuous WFR slightly shifts integrated CD14 monocytes — see Limitation 3), intrinsic state shift **82.0%**, top 10 genes (`gene_table(10)`, sorted by Simes FDR then $|t|$): `ISG20, ISG15, CCR7, IFIT3, IFI6, CXCL10, RABGAP1L, IFITM3, LY6E, TMSB10` (`0` false genes on within-cell-type expression-shuffle nulls).
-
-![Calibration and Compositional Closure](figures/fig1_calibration_and_closure.png)
-
-![Power, Localization, and Abundance-vs-State Decomposition](figures/fig2_power_and_decomposition.png)
-
----
-
-### 3. Clinical & Biological Cohorts (992,497 Real Cells Evaluated Across 4 Public Datasets: 862,234 Primary Contrasts + 130,263 Smillie Null Controls)
-
-| Public Cohort | Cells Evaluated (Samples) | Design | Real-Patient Null FWER | Runtime (DA only / DA+State) | Key Findings & Honest Caveats |
-|---|---:|---|---:|---:|---|
-| **Stephenson 2021** (COVID-19 PBMC, public curated 62.5k cohort) | 59,873 (113 patients) | `~ Status + Site + sex` | **0 / 10** (Milo 0/3, CNA 0/3) | **3.44s GPU / 4.27s CPU** (31.9s DA+state) | Significant expansion of plasmablasts (+2.10 log2FC, **76% sig**), activated CD4/CD8 T (+1.56/+1.56, 86%/65% sig), IgA plasma (+1.16) and depletion of myeloid DCs (-1.45, **53% sig**), DCs (-1.22, 43% sig), and MAIT (-0.97, **56% sig**); **6.4% DA sig**, **67.2% state sig**, **0.0% `|log2FC| > 5`** |
-| **Hagai 2018** (4-species phagocyte LPS6; unintegrated PCA) | 77,642 (25 samples) | `~ condition + species + batch` | **1 / 10 DA, 0 / 10 state, 0 / 10 gene** | **11.71s GPU** (DA) / 23.6s (Full) | Fake DA held to **15.1%** (`|log2FC| > 5` is **3.8%**); leaf-isolated Gauss–Markov WLS intrinsic test detects **8.6% omnibus `STATE_sig` (23 leaves)** (`0.03%` on exact-null pig); LOO+HC3 per-gene Simes is conservative at `df = 3` (`0` genes at FDR 5%, `0/10` null splits) while ranking top candidates (`Slamf7, Olr1, Nfkbia, Rnft1, Adora2a, Ccl4, Retn, Bicc1, S100a9, Brd8`; see Limitation 2) |
-| **Smillie 2019** (Ulcerative Colitis colon; Inflamed vs. Healthy) | 235,229 (56 samples; +130k null) | `~ Health + Location` | **2 / 10** (130k Non-inflamed; 4.11s) | **11.61s GPU** (DA) / 23.6s (2k HVG state) | Strong mucosal remodeling: M cells (+1.41 log2FC, **51% sig**) & Mast (+0.14) vs. depletion of Glia (-2.31, **89% sig**), Fibroblasts (-1.84, 45% sig), Stem (-1.45, **70% sig**), Cycling TA (**62% sig**), and Absorptive (-1.29, 42% sig); **25.7% DA sig**, **32.5% state sig**, **0.41% `|log2FC| > 5`** |
-| **Zhang 2021** (TNBC Immunotherapy; Tumor vs. Blood) | 489,490 (78 samples) | `~ Origin + Treatment` | **0 / 10** (322k Blood) | **9.66s GPU** (ALL 489k cells) | Broad tumor-microenvironment remodeling: tumor B-cell (+0.99, **68% sig**) & T-cell (+0.27, **56.5% sig**) enrichment vs. ILC depletion (-0.77, **55% sig**); **54.5% DA sig** overall (30.6% of cells beyond `|log2FC| > 5` on tissue-exclusive populations) |
-
----
-
-### 4. Scaling, Memory & Repeatability (Warmed, Zero OOM)
-
-| Scale | Donors | Hardware | Runtime | Peak GPU VRAM | Repeatability (`max |diff|`) |
-|---|---:|---|---:|---:|---:|
-| 30,000 cells | 20–24 | CPU | **0.73–1.27 s** | — | Bit-exact (`0.00e+00`) |
-| 100,000 cells | 50 | CPU | **2.39 s** | — | Bit-exact (`0.00e+00`) |
-| 100,000 cells | 50 | H100 GPU | **1.72 s** | **0.17 GB** | `5.40e-25` |
-| 1,000,000 cells | 100 | H100 GPU | **6.98 s** | **0.35 GB** | `7.44e-23` |
-| **10,000,000 cells** | **200** | **H100 GPU** | **56.71 s** | **3.50 GB** | `7.43e-26` |
-
-*(Compare on 30k–60k cells: Milo `k=30` 2.7–9.7s, Milo `k=100` 5.6–7.6s, CNA 7.4–14.1s, PB-DESeq2 14–50s, scCODA 56.6s. With `align="auto"`, `Fulcrum` runs two full quantization passes to avoid any discontinuous binary pipeline switch; passing `align="none"` on already-integrated embeddings halves runtime. GPU-vs-GPU repeat runs agree within `~1e-24`; CPU-vs-GPU LFC agrees within float32 quantization tolerance.)*
-
-![Clinical Generalization and 10M-Cell Scaling](figures/fig3_clinical_and_scale.png)
-
----
-
-## Honest Limitations & Tradeoffs
-
-1. **Compositional mode identifiability:** Although `Fulcrum` removes any hard $\pi_0 \ge 1/2$ majority-null clamp (so manifolds where $>50\%$ of states shift in different directions remain cleanly modeled via the $\tilde{v}_m$-weighted Cauchy mode), if $>50\%$ of distinct states shift identically in the same direction with no spike-in controls, absolute scale remains fundamentally unidentifiable.
-2. **Parametric gene-level Simes & stratified 3-vs-3 combinatorial floor:** Leaf-level omnibus DA and intrinsic state-shift tests are calibrated via donor-level resampling (`3/40` combined real-patient DA null splits; `0/10` Hagai state & gene nulls; `0` false genes on both Kang and Stephenson expression-shuffle nulls). Because exact permutation inference is used uniformly whenever a categorical design has $\ge 32$ global permutations (preserving exact paired permutations), any leaf restricted entirely to a single 3-vs-3 stratum has only $\binom{6}{3}/2 = 10$ distinct within-stratum permutations (exact combinatorial floor $p_{\min} = 0.10 > 0.05$; power reaches $1.00$ at 4-vs-4 or unstratified 3-vs-3). On low-df multi-species cohorts such as Hagai (`df = 3`), LOO+HC3 gene-level Simes calls `0` genes on real data and `0/10` unstimulated null splits, though within-species expression shuffles can still call ~50–85 false genes even while leaf-level `fulcrum_state_sig` stays `0.0%`; always gate hypothesis testing on `fulcrum_state_sig` and use `gene_table()` for candidate ranking. In addition, both the permutation and Langsrud orthogonal-rotation leaf state tests (as well as the per-gene table) assume equal donor-to-donor variance across conditions (homoscedasticity): balanced designs remain calibrated (`0–5%` FWER), whereas strongly unbalanced designs in which the *smaller* group has higher donor-to-donor variance (e.g., `8v4`, `9v3`, or `20v10` with $1.5\times$ larger SD in the smaller arm) exhibit inflated false state calls (`29–80%` on rotation / `82–99.5%` on permutation; conservative when the larger group is more variable).
-3. **Coupled-shift alignment operating envelope:** Smooth James–Stein + Gaussian-non-overlap WFR alignment eliminates fake DA on 59/60 2.5-SD coupled shifts (`1.7%` mean, `0.0%` median). On already-integrated embeddings (e.g., Seurat-integrated Kang PBMC), passing `align="none"` avoids unnecessary pullback (Kang DA drops from `20.4%` to `12.0%`). At extreme displacements ($\ge 5\text{ SD}$), WFR pullback decays smoothly toward zero (leaving fake DA uncorrected, with `birth_index` rising to `~0.1–0.2`) so genuine de novo populations are not erroneously merged.
-4. **Rare-subpopulation sensitivity vs. pure Schwarz BIC:** Using one unified Schwarz-BIC quantization criterion without extra spike-override branches gives honest, calibrated rare-subpopulation detection (0.5% embedded subpopulation: AUPRC `0.651`, TPR `0.214`, FDP `0.206`—still >20× higher TPR than Milo/CNA/PB-DESeq2, with occasional 0-TPR seeds when a tiny 0.5% subcluster sits within 2.4 SD of its parent).
-5. **Within-cohort ranking for `fulcrum_birth_index` & high-dimensional dense expression:** `fulcrum_birth_index` is intended for within-cohort relative ranking rather than a universal cutoff. For massive atlases ($N > 200\text{k}, G > 15\text{k}$), running `test_intrinsic=True` on 2,000–5,000 HVGs keeps local SVD GCV-ridge residualization fast and memory-bounded.
-
----
-
-## Citation & License
-
-Released under the **MIT License** (see `LICENSE` and `CITATION.cff`).
+MIT License. Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. See `CITATION.cff` for citation details.

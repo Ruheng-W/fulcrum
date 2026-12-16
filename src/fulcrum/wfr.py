@@ -1,10 +1,48 @@
-"""Smooth Continuous Normal-Bundle Macro-WFR Pullback with James-Stein Empirical-Bayes Shrinkage."""
+"""Smooth Global Leave-One-Sample-Out Macro-WFR Pullback with Exact Trace James-Stein Shrinkage (CPU/CUDA)."""
 from __future__ import annotations
 import math
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import pdist
-from .quantize import QuantizedManifold
+from .quantize import QuantizedManifold, _resolve_torch_device
+
+
+def _collect_stats_cuda(Z32: np.ndarray, donor_codes: np.ndarray, cell_macro: np.ndarray, D: int, M_macro: int, torch_dev):
+    """Exact GPU scatter_add for (D, M_macro) counts, sums, and within-donor macro trace variances."""
+    import torch
+    N, K = Z32.shape
+    DM = D * M_macro
+    counts = torch.zeros(DM, dtype=torch.int64, device=torch_dev)
+    sums = torch.zeros((DM, K), dtype=torch.float64, device=torch_dev)
+    chunk = 262144
+    with torch.no_grad():
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            Zc = torch.as_tensor(Z32[s:e], dtype=torch.float64, device=torch_dev)
+            dc = torch.as_tensor(donor_codes[s:e], dtype=torch.long, device=torch_dev)
+            mc = torch.as_tensor(cell_macro[s:e], dtype=torch.long, device=torch_dev)
+            gid = dc * M_macro + mc
+            counts.scatter_add_(0, gid, torch.ones_like(gid, dtype=torch.int64))
+            sums.index_add_(0, gid, Zc)
+
+        means = sums / torch.clamp(counts.unsqueeze(1).to(torch.float64), min=1.0)
+        donor_tot = counts.view(D, M_macro).sum(dim=1, keepdim=True).clamp(min=1).to(torch.float64)
+        w_dm = (counts.view(D, M_macro).to(torch.float64) / donor_tot) / torch.clamp(counts.view(D, M_macro).to(torch.float64) - 1.0, min=1.0)
+        w_dm = torch.where(counts.view(D, M_macro) >= 2, w_dm, torch.zeros_like(w_dm)).view(DM)
+
+        # We only need tr(Sigma_c) = sum_i w_i ||z_i - mu||^2 (O(N K), ZERO K x K matrix!)
+        tr_sums = torch.zeros(M_macro, dtype=torch.float64, device=torch_dev)
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            Zc = torch.as_tensor(Z32[s:e], dtype=torch.float64, device=torch_dev)
+            dc = torch.as_tensor(donor_codes[s:e], dtype=torch.long, device=torch_dev)
+            mc = torch.as_tensor(cell_macro[s:e], dtype=torch.long, device=torch_dev)
+            gid = dc * M_macro + mc
+            Xc = Zc - means[gid]
+            r2 = torch.sum(Xc * Xc, dim=1) * w_dm[gid]
+            tr_sums.scatter_add_(0, mc, r2)
+
+    return counts.view(D, M_macro).cpu().numpy(), sums.view(D, M_macro, K).cpu().numpy(), tr_sums.cpu().numpy()
 
 
 def normal_bundle_macro_wfr_pullback(
@@ -13,20 +51,17 @@ def normal_bundle_macro_wfr_pullback(
     eigvals_L: np.ndarray,
     eigvecs_L: np.ndarray,
     tau_comp: float,
+    batch_strata: np.ndarray | None = None,
+    device: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Smooth, continuous Lagrangian Normal-Bundle Macro-WFR Pullback:
-      1. Macro-lineage partition at effective spectral rank M_macro = round(tr(exp(-tau_comp * L))).
-      2. Pure smooth KL-Unbalanced Optimal Transport (WFR Sinkhorn) with marginal penalty
-         tau_kl = (0.5 * d_inter)^2 and entropic scale eps = median(leaf_iso_vars) — zero hard cost cliffs.
-      3. Exact smooth barycentric displacement v_disp = A_{d,c} - (Pi_j @ ref_C) / sum(Pi_j),
-         softly projected onto the normal bundle via continuous spectral ridge filter
-         w_norm(lam_k) = 1 / (1 + max(lam_k / lam_med - 1, 0)) (zero hard eigenvalue cutoffs!).
-      4. Smooth positive-part James-Stein Empirical-Bayes shrinkage weight:
-           w_WFR = (1 - nu_{d,c}) * max(0, 1 - (K_eff * dir_var / n_{d,c}) / ||v_perp||^2) * (1 - exp(-||v_perp||^2 / (2 * dir_var)))
-         applied continuously to all donors (zero binary threshold or double-veto cliff).
-
-    Returns: (Z_aligned, cell_birth_index, cell_normal_disp)
+    Smooth Global Leave-One-Sample-Out Macro-WFR Pullback:
+      - Aligns each sample d against the leave-one-sample-out barycenter ref_C^{(-d)} across all
+        other samples via converged log-domain KL-UOT Sinkhorn (aligning both nuisance batch effects
+        and condition-induced embedding shifts while leaving distant species / de novo births unmatched).
+      - Applies exact multivariate positive-part James-Stein shrinkage:
+          w_JS = (1 - nu_j) * max(0, 1 - (loo_scale * tr(Sigma_c) / n_dc) / ||v_disp||^2)
+      - Pure GPU scatter_add for O(N K) 10M-cell throughput (exact same math!).
     """
     N, K = Z.shape
     D = len(qm.donor_names)
@@ -47,106 +82,98 @@ def normal_bundle_macro_wfr_pullback(
         M_macro = M
 
     cell_macro = leaf_macro[qm.cell_leaf_hard]
-    d_order = np.argsort(qm.donor_codes, kind="mergesort")
-    d_sorted = qm.donor_codes[d_order]
-    d_starts = np.searchsorted(d_sorted, np.arange(D), side="left")
-    d_ends = np.searchsorted(d_sorted, np.arange(D), side="right")
+    Z32 = np.asarray(Z, dtype=np.float32)
+    torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
+
+    if torch_dev is not None:
+        dm_counts, dm_sums, tr_sums = _collect_stats_cuda(Z32, qm.donor_codes, cell_macro, D, M_macro, torch_dev)
+    else:
+        dm_counts = np.zeros((D, M_macro), dtype=np.int64)
+        dm_sums = np.zeros((D, M_macro, K), dtype=np.float64)
+        tr_sums = np.zeros(M_macro, dtype=np.float64)
+        d_order = np.argsort(qm.donor_codes, kind="mergesort")
+        d_sorted = qm.donor_codes[d_order]
+        d_starts = np.searchsorted(d_sorted, np.arange(D), side="left")
+        d_ends = np.searchsorted(d_sorted, np.arange(D), side="right")
+        for d in range(D):
+            s_i, e_i = int(d_starts[d]), int(d_ends[d])
+            nd = e_i - s_i
+            if nd == 0:
+                continue
+            idx_d = d_order[s_i:e_i]
+            cm_d = cell_macro[idx_d]
+            counts_c = np.bincount(cm_d, minlength=M_macro)
+            nz_c = np.where(counts_c > 0)[0]
+            ord_c = np.argsort(cm_d, kind="mergesort")
+            cm_s = cm_d[ord_c]
+            idx_s = idx_d[ord_c]
+            c_starts = np.searchsorted(cm_s, nz_c, side="left")
+            c_ends = np.searchsorted(cm_s, nz_c, side="right")
+            for k_idx, c in enumerate(nz_c):
+                cs, ce = int(c_starts[k_idx]), int(c_ends[k_idx])
+                nc = ce - cs
+                Zc = Z[idx_s[cs:ce]].astype(np.float64, copy=False)
+                s_z = np.sum(Zc, axis=0)
+                ci = int(c)
+                dm_counts[d, ci] = nc
+                dm_sums[d, ci] = s_z
+                if nc >= 2:
+                    mu_c = s_z / float(nc)
+                    Xc = Zc - mu_c
+                    tr_sums[ci] += (float(nc) / float(nd)) * (float(np.sum(Xc * Xc)) / float(nc - 1))
+
+    donor_totals = np.maximum(np.sum(dm_counts, axis=1), 1).astype(np.float64)
+    w_sums = np.sum(np.where(dm_counts >= 2, dm_counts / donor_totals[:, None], 0.0), axis=0)
 
     donor_cents: dict[int, np.ndarray] = {}
     donor_masses: dict[int, np.ndarray] = {}
     donor_ids: dict[int, np.ndarray] = {}
     donor_counts_mc: dict[int, np.ndarray] = {}
     within_inter_dists: list[float] = []
-    ref_c_sum = np.zeros((M_macro, K), dtype=np.float64)
-    ref_m_sum = np.zeros(M_macro, dtype=np.float64)
-    c_sums = [np.zeros((K, K), dtype=np.float64) for _ in range(M_macro)]
-    w_sums = np.zeros(M_macro, dtype=np.float64)
 
     for d in range(D):
-        s_i, e_i = int(d_starts[d]), int(d_ends[d])
-        nd = e_i - s_i
-        if nd == 0:
-            continue
-        idx_d = d_order[s_i:e_i]
-        cm_d = cell_macro[idx_d]
-        counts_c = np.bincount(cm_d, minlength=M_macro)
-        nz_c = np.where(counts_c > 0)[0]
+        nz_c = np.where(dm_counts[d] > 0)[0]
         if len(nz_c) == 0:
             continue
-
-        ord_c = np.argsort(cm_d, kind="mergesort")
-        cm_s = cm_d[ord_c]
-        idx_s = idx_d[ord_c]
-        c_starts = np.searchsorted(cm_s, nz_c, side="left")
-        c_ends = np.searchsorted(cm_s, nz_c, side="right")
-
-        w_cell = 1.0 / (float(D) * float(nd))
-        present_c, cents, masses, ncs = [], [], [], []
-        for k_idx, c in enumerate(nz_c):
-            cs, ce = int(c_starts[k_idx]), int(c_ends[k_idx])
-            nc = ce - cs
-            Zc = np.asarray(Z[idx_s[cs:ce]], dtype=np.float64)
-            s_z = np.sum(Zc, axis=0)
-            ci = int(c)
-            ref_c_sum[ci] += w_cell * s_z
-            ref_m_sum[ci] += w_cell * float(nc)
-            mu_c = s_z / float(nc)
-            w_dc = float(nc) / float(nd)
-            if nc >= 2:
-                Xc = Zc - mu_c
-                c_sums[ci] += w_dc * ((Xc.T @ Xc) / float(nc - 1))
-                w_sums[ci] += w_dc
-            present_c.append(ci)
-            cents.append(mu_c)
-            masses.append(w_dc)
-            ncs.append(nc)
-
-        if len(cents) >= 2:
-            dists = pdist(np.vstack(cents))
+        ncs = dm_counts[d, nz_c]
+        cents = dm_sums[d, nz_c] / ncs[:, None].astype(np.float64)
+        masses = ncs.astype(np.float64) / donor_totals[d]
+        if len(nz_c) >= 2:
+            dists = pdist(cents)
             within_inter_dists.extend(dists[dists > 1e-8].tolist())
-        donor_cents[d] = np.vstack(cents)
-        donor_masses[d] = np.array(masses, dtype=np.float64)
-        donor_ids[d] = np.array(present_c, dtype=np.int32)
-        donor_counts_mc[d] = np.array(ncs, dtype=np.int64)
+        donor_cents[d] = cents
+        donor_masses[d] = masses
+        donor_ids[d] = nz_c.astype(np.int32)
+        donor_counts_mc[d] = ncs
 
     if len(within_inter_dists) == 0:
         return Z, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
 
-    # Pooled within-donor covariance & continuous spectral normal-bundle filter P_perp[c]
-    pooled_cov: dict[int, np.ndarray] = {}
-    normal_proj: dict[int, tuple[np.ndarray, float]] = {}
     global_iso = max(float(np.median(qm.leaf_iso_vars)), 1e-12)
-    for c in range(M_macro):
-        if float(w_sums[c]) > 1e-12:
-            pc = 0.5 * (c_sums[c] + c_sums[c].T) / float(w_sums[c])
-        else:
-            pc = global_iso * np.eye(K, dtype=np.float64)
-        pooled_cov[c] = pc
-        ev, evec = np.linalg.eigh(pc)
-        ev = np.maximum(ev, 0.0)
-        lam_med = max(float(np.median(ev)), global_iso * 1e-6)
-        # Smooth continuous normal-bundle weight: 1 on bulk directions (lam <= lam_med), smoothly decaying as lam_med / lam on tangent axes
-        w_n = 1.0 / (1.0 + np.maximum(ev / lam_med - 1.0, 0.0))
-        P_n = (evec * w_n[None, :]) @ evec.T
-        k_eff = max(float(np.sum(w_n * w_n)), 1.0)
-        normal_proj[c] = (P_n, k_eff)
+    pooled_tr = np.where(w_sums > 1e-12, tr_sums / np.maximum(w_sums, 1e-12), K * global_iso)
 
     d_inter = float(np.median(within_inter_dists))
     r_cut = 0.5 * d_inter
-    eps_wfr = max(global_iso, 1e-12)
-
-    active_ref = ref_m_sum > 1e-12
-    ref_C = ref_c_sum[active_ref] / ref_m_sum[active_ref][:, None]
-    ref_w = ref_m_sum[active_ref]
-    ref_w = ref_w / np.sum(ref_w)
-    M_ref = len(ref_w)
-
     tau_kl = r_cut * r_cut
+    eps_wfr = max(global_iso, 0.05 * tau_kl, 1e-12)
     rho = tau_kl / (tau_kl + eps_wfr)
 
-    Z_aligned = np.array(Z, dtype=np.float64, copy=True)
-    cell_birth = np.zeros(N, dtype=np.float64)
-    cell_ndisp = np.zeros(N, dtype=np.float64)
+    # Precompute global and per-stratum donor lists for exact Leave-One-Sample-Out barycenters ref_C^{(-d)}[s]:
+    # Aligns each sample d against all OTHER samples in its nuisance stratum s (for paired designs of size 2,
+    # couples treated <-> control directly; for single-stratum or continuous designs, uses global LOO!).
+    w_d_norm = 1.0 / (float(D) * donor_totals)
+    tot_c_sum = np.sum(dm_sums * w_d_norm[:, None, None], axis=0)
+    tot_m_sum = np.sum(dm_counts * w_d_norm[:, None], axis=0)
+    stratum_donors: dict[int, np.ndarray] = {}
+    if batch_strata is not None:
+        for s_val in np.unique(batch_strata):
+            d_in_s = np.where(batch_strata == s_val)[0]
+            if len(d_in_s) >= 2:
+                stratum_donors[int(s_val)] = d_in_s
+
+    pulls_dm = np.zeros((D, M_macro, K), dtype=np.float32)
+    birth_dm = np.zeros((D, M_macro), dtype=np.float64)
+    ndisp_dm = np.zeros((D, M_macro), dtype=np.float64)
 
     for d in range(D):
         if d not in donor_cents or len(donor_cents[d]) == 0:
@@ -156,63 +183,76 @@ def normal_bundle_macro_wfr_pullback(
         a_w = a_w / max(float(np.sum(a_w)), 1e-12)
         J = len(a_w)
 
-        # Pure smooth KL-UOT (WFR) Gibbs kernel: zero hard 1e6 cost cliff!
+        if batch_strata is not None and int(batch_strata[d]) in stratum_donors:
+            d_in_s = stratum_donors[int(batch_strata[d])]
+            others = d_in_s[d_in_s != d]
+            n_s = len(d_in_s)
+            wo = 1.0 / (float(len(others)) * donor_totals[others])
+            oc_sum = np.sum(dm_sums[others] * wo[:, None, None], axis=0)
+            om_sum = np.sum(dm_counts[others] * wo[:, None], axis=0)
+            loo_scale = float(n_s - 1) / float(n_s)
+        else:
+            oc_sum = tot_c_sum - dm_sums[d] * w_d_norm[d]
+            om_sum = np.maximum(tot_m_sum - dm_counts[d] * w_d_norm[d], 0.0)
+            loo_scale = float(D - 1) / float(D)
+        o_act = om_sum > 1e-12
+        if not np.any(o_act):
+            continue
+        ref_C = oc_sum[o_act] / om_sum[o_act][:, None]
+        ref_w = om_sum[o_act] / np.sum(om_sum[o_act])
+        M_ref = len(ref_w)
+
         D2 = np.sum((A_C[:, None, :] - ref_C[None, :, :]) ** 2, axis=2)
-        K_mat = np.exp(-np.minimum(D2 / eps_wfr, 500.0))
-
-        u = np.ones(J, dtype=np.float64)
-        v = np.ones(M_ref, dtype=np.float64)
-        for _ in range(80):
-            Kv = np.maximum(K_mat @ v, 1e-300)
-            u_new = (a_w / Kv) ** rho
-            Ktu = np.maximum(K_mat.T @ u_new, 1e-300)
-            v_new = (ref_w / Ktu) ** rho
-            if np.max(np.abs(u_new - u)) / max(float(np.max(u)), 1e-12) < 1e-7:
-                u, v = u_new, v_new
+        log_K = -D2 / eps_wfr
+        log_a = np.log(np.maximum(a_w, 1e-300))
+        log_b = np.log(np.maximum(ref_w, 1e-300))
+        f_log = np.zeros(J, dtype=np.float64)
+        g_log = np.zeros(M_ref, dtype=np.float64)
+        for _ in range(120):
+            m1 = log_K + g_log[None, :]
+            mx1 = np.max(m1, axis=1)
+            lse1 = mx1 + np.log(np.maximum(np.sum(np.exp(m1 - mx1[:, None]), axis=1), 1e-300))
+            f_new = rho * (log_a - lse1)
+            m2 = log_K.T + f_new[None, :]
+            mx2 = np.max(m2, axis=1)
+            lse2 = mx2 + np.log(np.maximum(np.sum(np.exp(m2 - mx2[:, None]), axis=1), 1e-300))
+            g_new = rho * (log_b - lse2)
+            if float(np.max(np.abs(f_new - f_log))) < 1e-5:
+                f_log, g_log = f_new, g_new
                 break
-            u, v = u_new, v_new
-
-        Pi = (u[:, None] * K_mat) * v[None, :]
+            f_log, g_log = f_new, g_new
+        Pi = np.exp(np.clip(log_K + f_log[:, None] + g_log[None, :], -700.0, 50.0))
         pi_row = np.sum(Pi, axis=1)
         nu_j = np.clip(1.0 - pi_row / np.maximum(a_w, 1e-12), 0.0, 1.0)
 
-        idx_d = d_order[int(d_starts[d]) : int(d_ends[d])]
-        cm_d = cell_macro[idx_d]
         pres_ids = donor_ids[d]
         ncs_d = donor_counts_mc[d]
-
-        ord_c = np.argsort(cm_d, kind="mergesort")
-        cm_s = cm_d[ord_c]
-        idx_s = idx_d[ord_c]
-        c_starts = np.searchsorted(cm_s, pres_ids, side="left")
-        c_ends = np.searchsorted(cm_s, pres_ids, side="right")
-
         for j_local, c_id in enumerate(pres_ids):
-            sel = idx_s[int(c_starts[j_local]) : int(c_ends[j_local])]
-            if len(sel) == 0:
-                continue
-            cell_birth[sel] = nu_j[j_local]
+            ci = int(c_id)
+            birth_dm[d, ci] = nu_j[j_local]
             if pi_row[j_local] <= 1e-30:
                 continue
-            # Exact smooth continuous WFR barycentric target (zero hard argmax discontinuity!)
             target_j = (Pi[j_local] @ ref_C) / pi_row[j_local]
-            v_disp = A_C[j_local] - target_j
-            P_n, k_eff = normal_proj[int(c_id)]
-            v_perp = P_n @ v_disp
-            norm2_perp = float(np.dot(v_perp, v_perp))
-            if norm2_perp <= 1e-18:
+            v_disp = loo_scale * (A_C[j_local] - target_j)
+            norm2 = float(np.dot(v_disp, v_disp))
+            if norm2 <= 1e-18:
                 continue
-            u_perp = v_perp / math.sqrt(norm2_perp)
-            dir_var = max(float(u_perp @ pooled_cov[int(c_id)] @ u_perp), global_iso * 1e-6)
-            # Smooth positive-part James-Stein Empirical-Bayes shrinkage weight (zero binary gate!)
-            noise_var = (k_eff * dir_var) / max(float(ncs_d[j_local]), 1.0)
-            # Smooth product of James-Stein statistical shrinkage and Gaussian support non-overlap (1 - exp(-d^2 / (2*sigma^2))):
-            # Preserves overlapping within-lineage subtype composition shifts while smoothly pulling back disjoint rigid shifts!
-            non_overlap = 1.0 - math.exp(-0.5 * norm2_perp / max(dir_var, 1e-12))
-            w_js = (1.0 - float(nu_j[j_local])) * max(0.0, 1.0 - noise_var / norm2_perp) * non_overlap
+            tr_c = max(float(pooled_tr[ci]), K * global_iso * 1e-6)
+            noise_var = (loo_scale * tr_c) / max(float(ncs_d[j_local]), 1.0)
+            w_js = (1.0 - float(nu_j[j_local])) * max(0.0, 1.0 - noise_var / norm2)
             if w_js > 0.0:
-                pull = w_js * v_perp
-                Z_aligned[sel] -= pull[None, :]
-                cell_ndisp[sel] = float(np.linalg.norm(pull))
+                pull = w_js * v_disp
+                pulls_dm[d, ci] = pull.astype(np.float32)
+                ndisp_dm[d, ci] = float(np.linalg.norm(pull))
+
+    gid_all = qm.donor_codes * M_macro + cell_macro
+    cell_birth = birth_dm.ravel()[gid_all]
+    cell_ndisp = ndisp_dm.ravel()[gid_all]
+    pulls_flat = pulls_dm.reshape(D * M_macro, K)
+    Z_aligned = np.array(Z32, dtype=np.float32, copy=True)
+    ch_sub = 262144
+    for s in range(0, N, ch_sub):
+        e = min(s + ch_sub, N)
+        Z_aligned[s:e] -= pulls_flat[gid_all[s:e]]
 
     return Z_aligned, cell_birth, cell_ndisp

@@ -126,7 +126,7 @@ def fit_arrays(
     normal_disp = np.zeros(len(donor_labels), dtype=np.float64)
     did_align = False
     if align == "auto":
-        Z_aligned, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(Z, qm, eigvals_L, eigvecs_L, tau_comp)
+        Z_aligned, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(Z, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, device=device)
         Z_use = Z_aligned
         did_align = bool(np.any(normal_disp > 0.0))
         qm = build_quantized_manifold(Z_use, donor_labels, device=device)
@@ -162,11 +162,12 @@ def fit_arrays(
     leaf_score = -np.log10(np.clip(da_res["leaf_pval"], 1e-16, 1.0))
 
     proj_da = project_leaf_values_streaming(
-        Z_use, qm, np.column_stack([leaf_lfc2, da_res["leaf_fdr"], leaf_score]), device=device
+        Z_use, qm, np.column_stack([leaf_lfc2, leaf_score]), device=device
     )
     da_lfc = proj_da[:, 0]
-    da_fdr = np.clip(proj_da[:, 1], 0.0, 1.0)
-    da_score = proj_da[:, 2]
+    da_score = proj_da[:, 1]
+    # Exact Bayes MAP leaf BH q-value (preserves rare-leaf FDR without soft-averaging dilution!)
+    da_fdr = np.clip(da_res["leaf_fdr"][qm.cell_leaf_hard], 0.0, 1.0)
     da_sig = da_fdr <= alpha
 
     # 6. Simultaneous streaming intrinsic transcriptional state-shift & gene attribution
