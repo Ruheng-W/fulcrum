@@ -247,7 +247,6 @@ def _1d_exact_gmm_bic_cuda(
     with torch.no_grad():
         w_sub = w_gpu[idx_t]
         p_sub = w_sub / max(mass, 1e-30)  # float64
-        p32 = p_sub.to(torch.float32)
         ax_t64 = torch.as_tensor(axes_mat, dtype=torch.float64, device=torch_dev)
         cent_t64 = cent_t.to(torch.float64)
 

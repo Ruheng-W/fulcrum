@@ -118,7 +118,7 @@ def fit_arrays(
 
     # 1. Deterministic O(N K log M) Schwarz-BIC Ward-PCA quantization & streaming soft-count accumulation
     qm = build_quantized_manifold(Z, donor_labels, device=device)
-    v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor)
+    v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
 
     # 2. Smooth Continuous Normal-Bundle Macro-WFR Pullback when align='auto' (zero binary pipeline flip!)
     Z_use = Z
@@ -130,7 +130,7 @@ def fit_arrays(
         Z_use = Z_aligned
         did_align = bool(np.any(normal_disp > 0.0))
         qm = build_quantized_manifold(Z_use, donor_labels, device=device)
-        v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor)
+        v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
 
     # 3. Stage-1 strictly label-blind Poisson-Cauchy donor offsets
     log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde)

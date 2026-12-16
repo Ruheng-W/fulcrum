@@ -90,7 +90,7 @@ def test_intrinsic_state_shift(
       - Strictly leaf-isolated (zero sibling-leaf borrowing).
       - Exact algebraic estimability requirement only (leaf residual df >= 1 and ||xp_orth|| > 1e-8).
       - Exact O(D^2 M) donor residual-expression Gram matrices over all G genes (zero gene-PC truncation).
-      - Unified global null calibration (exact within-stratum permutations or donor-coupled Mammen wild)
+      - Unified global null calibration (exact within-stratum permutations or Langsrud (2005) donor-coupled orthogonal-subspace rotation)
         with exact pooled empirical p-values + standard weighted BH q-values.
     """
     N, G = X_expr.shape
@@ -230,7 +230,7 @@ def test_intrinsic_state_shift(
         leaf_df_res[m] = df_ws
         leaf_shift_mag[m] = math.sqrt(ss_cond / max(float(G), 1.0))
 
-        # Per-gene donor-level Smyth-EB moderated t-statistics inside leaf m
+        # Per-gene donor-level LOO + HC3 Student-t statistics inside leaf m
         proj_g = u_xp @ R_tilde
         beta_g = proj_g / nrm_x
         ss_tot_g = np.sum(R_tilde * R_tilde, axis=0)
@@ -254,19 +254,20 @@ def test_intrinsic_state_shift(
                 sgn = np.sign(proj_g)
                 min_same_sign = np.min(sgn[None, :] * loo_projs, axis=0)
                 proj_rob = sgn * np.maximum(min_same_sign, 0.0)
-                # MacKinnon-White HC3 (jackknife) + OLS variance
+                # MacKinnon-White HC3 (jackknife) + OLS variance paired with LOO contrast projection proj_rob
                 s2_hc3 = np.sum(delta_mat * delta_mat, axis=0)
                 s2_eff = np.maximum(s2_g, s2_hc3)
                 valid_var = s2_eff[active_g] > 1e-12 * np.maximum(ss_tot_g[active_g], 1e-12)
                 t_g = np.zeros(G, dtype=np.float64)
-                p_g_leaf = np.ones(G, dtype=np.float64)
+                p_g_leaf = np.full(G, np.nan, dtype=np.float64)
                 act_idx = np.where(active_g)[0][valid_var]
                 if len(act_idx) > 0:
                     t_g[act_idx] = proj_rob[act_idx] / np.sqrt(s2_eff[act_idx])
                     p_g_leaf[act_idx] = np.clip(2.0 * student_t.sf(np.abs(t_g[act_idx]), df=df_m), 1e-300, 1.0)
                 gene_leaf_pvals.append(p_g_leaf)
                 abs_t = np.abs(t_g)
-                upd = (p_g_leaf < gene_best_p) | ((p_g_leaf == gene_best_p) & (abs_t > gene_best_abs))
+                p_cmp = np.where(np.isnan(p_g_leaf), 1.0, p_g_leaf)
+                upd = (p_cmp < gene_best_p) | ((p_cmp == gene_best_p) & (abs_t > gene_best_abs))
                 gene_best_p[upd] = p_g_leaf[upd]
                 gene_best_abs[upd] = abs_t[upd]
                 gene_best_t[upd] = t_g[upd]
@@ -374,11 +375,12 @@ def test_intrinsic_state_shift(
     cell_fdr = np.clip(leaf_fdr[qm.cell_leaf_hard], 0.0, 1.0)
     cell_sig = cell_fdr <= alpha
 
-    # Exact per-gene Simes combination across active leaves + BH across genes
+    # Exact per-gene Simes combination across all active leaves + BH across genes
     if len(gene_leaf_pvals) > 0:
         P_mat = np.vstack(gene_leaf_pvals)
-        n_l = P_mat.shape[0]
-        P_sorted = np.sort(P_mat, axis=0)
+        P_clean = np.where(np.isnan(P_mat), 1.0, P_mat)
+        n_l = P_clean.shape[0]
+        P_sorted = np.sort(P_clean, axis=0)
         ranks = np.arange(1, n_l + 1, dtype=np.float64)[:, None]
         gene_pval = np.clip(np.min((n_l / ranks) * P_sorted, axis=0), 1e-300, 1.0)
         gene_fdr = weighted_bh_qvals(gene_pval)

@@ -1,20 +1,25 @@
-"""Closed-Form Spectral Heat-Trace Weights and Two-Stage Unconstrained Asymmetric EB Compositional Gauge."""
+"""Closed-Form Spectral Heat-Trace Weights and Two-Stage Unconstrained Symmetric EB Compositional Gauge."""
 from __future__ import annotations
 import math
 import numpy as np
-from scipy.special import ndtr, gammaln
+from scipy.special import gammaln
 
 
 def compute_heat_trace_weights(
     gram_leaves: np.ndarray,
     leaf_masses: np.ndarray,
     n_eff_donor: float,
+    C_leaf: np.ndarray | None = None,
+    donor_counts: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """
-    Dimension-free, repartition-invariant Spectral Heat-Trace weights:
-      v_tilde_m(tau_comp) propto (1 - exp(-N_eff * w_m)) * (exp(-tau_comp * L))_{mm},
+    Dimension-free, repartition-invariant, strictly label-blind Spectral Heat-Trace weights:
+      v_tilde_m(tau_comp) propto (1 - exp(-N_eff * w_m)) * (D_eff(m) / D) * (exp(-tau_comp * L))_{mm},
     where tau_comp = (tr(L) / tr(L^2)) * log(M) is the closed-form spectral relaxation time
-    of the symmetric bipartite leaf Laplacian L = I - S (zero grid search or peak-picking cascade).
+    of the symmetric bipartite leaf Laplacian L = I - S, and D_eff(m) / D = (sum_d p_dm)^2 / (D sum_d p_dm^2)
+    is the strictly label-blind Kish effective fraction of supporting donors (downweighting
+    donor-specific or condition-exclusive islands in the compositional gauge while preserving exact
+    finite-sample exchangeability under H0).
     """
     M = len(leaf_masses)
     if M <= 1:
@@ -35,7 +40,18 @@ def compute_heat_trace_weights(
     diag_ht = (eigvecs * eigvecs) @ exp_ev
     # Smooth continuous Poisson support weight (1 - exp(-N_eff * w_m)): smoothly vanishes for dust leaves
     pois_w = 1.0 - np.exp(-np.maximum(n_eff_donor * leaf_masses, 0.0))
-    v_tilde = np.maximum(diag_ht * pois_w, 0.0)
+
+    # Strictly label-blind Kish donor-replication fraction D_eff(m) / D in [1/D, 1]
+    if C_leaf is not None and donor_counts is not None and C_leaf.shape[0] >= 2:
+        D = float(C_leaf.shape[0])
+        P_dm = np.maximum(C_leaf, 0.0) / np.maximum(donor_counts.astype(np.float64)[:, None], 1.0)
+        s1 = np.sum(P_dm, axis=0)
+        s2 = np.sum(P_dm * P_dm, axis=0)
+        donor_rep_w = np.where(s2 > 1e-30, (s1 * s1) / (D * s2), 0.0)
+    else:
+        donor_rep_w = np.ones(M, dtype=np.float64)
+
+    v_tilde = np.maximum(diag_ht * pois_w * donor_rep_w, 0.0)
     s_v = float(np.sum(v_tilde))
     if s_v > 0.0:
         v_tilde /= s_v
@@ -98,7 +114,7 @@ def stage1_cauchy_donor_offsets(
 
 
 def _cauchy_mode_batch(beta: np.ndarray, se: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """Vectorized v_tilde-weighted Cauchy MLE for initial Stage-2 shift across (B, M)."""
+    """Vectorized v_tilde-weighted Cauchy MLE for Stage-2 compositional shift across (B, M)."""
     se2 = se * se
     se_med = np.median(se, axis=1, keepdims=True)
     scale2 = np.maximum(se2, 0.25 * se_med * se_med)
@@ -122,11 +138,13 @@ def stage2_asymmetric_eb_gauge_batch(
     n_em: int = 25,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Row-independent Stage-2 Compositional Gauge & Empirical Bayes Posterior Mean:
+    Row-independent Stage-2 Compositional Gauge & Sign-Preserving Symmetric EB Posterior Mean:
       1. Exact v_tilde-weighted Cauchy/Lorentzian mode MLE c_hat (strictly identifiable without any
          hard pi_0 >= 0.5 majority clamp, and immune to slab-absorption location drift).
-      2. Single unconstrained convex Empirical Bayes spike-and-slab EM at beta + c_hat over a
-         per-row canonical scale grid -> returns exact posterior mean E[theta | beta + c_hat, se].
+      2. Unconstrained convex Empirical Bayes symmetric normal scale-mixture EM (Stephens 2017 ash,
+         1 point mass + 10 zero-centered normal slabs) at x = beta + c_hat:
+         guarantees exact sign preservation (sign(EB) == sign(x) for every leaf) and exact
+         expansion-vs-depletion shrinkage symmetry.
     """
     beta = np.asarray(beta, dtype=np.float64)
     se = np.maximum(np.asarray(se, dtype=np.float64), 1e-8)
@@ -145,7 +163,6 @@ def stage2_asymmetric_eb_gauge_batch(
     w = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
     c_opt = _cauchy_mode_batch(beta, se, w)  # (B,)
 
-    # Strictly per-row canonical scale grid (zero cross-row coupling!)
     x = beta + c_opt[:, None]  # (B, M)
     se_med = np.maximum(np.median(se, axis=1), 1e-4)
     max_abs = np.max(np.abs(x), axis=1)
@@ -164,26 +181,17 @@ def stage2_asymmetric_eb_gauge_batch(
     se2_3 = (se * se)[:, :, None]
     sig2_3 = (sigmas * sigmas)[:, None, :]
     tot_var_g = se2_3 + sig2_3
-    tot_sd_g = np.sqrt(tot_var_g)
-    inv_tot_sd_g = 1.0 / tot_sd_g
-    norm_c_g = 2.0 / (math.sqrt(2.0 * math.pi) * tot_sd_g)
-    skew_fac_g = sigmas[:, None, :] / (se[:, :, None] * tot_sd_g)
-    n_comp = 1 + 2 * n_grid
+    n_comp = 1 + n_grid
 
     f0 = np.exp(t_log_const[None, :] - log_se + t_exp[None, :] * np.log1p((x * x) * inv_df_se2))
-    x3 = x[:, :, None]
-    z_g = x3 * inv_tot_sd_g
-    base_g = norm_c_g * np.exp(-0.5 * np.minimum(z_g * z_g, 700.0))
-    arg_g = x3 * skew_fac_g
-    fp = base_g * ndtr(arg_g)
-    fm = base_g * ndtr(-arg_g)
+    z2_g = (x[:, :, None] ** 2) / tot_var_g
+    fk = np.exp(-0.5 * np.minimum(z2_g, 700.0)) / np.sqrt(2.0 * math.pi * tot_var_g)
 
     F = np.empty((B, M, n_comp), dtype=np.float64)
     F[:, :, 0] = np.maximum(f0, 1e-300)
-    F[:, :, 1 : 1 + n_grid] = np.maximum(fp, 1e-300)
-    F[:, :, 1 + n_grid :] = np.maximum(fm, 1e-300)
+    F[:, :, 1:] = np.maximum(fk, 1e-300)
 
-    pi = np.full((B, n_comp), 0.5 / (2 * n_grid), dtype=np.float64)
+    pi = np.full((B, n_comp), 0.5 / n_grid, dtype=np.float64)
     pi[:, 0] = 0.5
     for _ in range(n_em):
         mix = np.einsum("bmk,bk->bm", F, pi)
@@ -195,17 +203,7 @@ def stage2_asymmetric_eb_gauge_batch(
     mix = np.einsum("bmk,bk->bm", F, pi)
     resp = (F * pi[:, None, :]) / np.maximum(mix[:, :, None], 1e-300)
     shrink_g = sig2_3 / tot_var_g
-    mu_p = x3 * shrink_g
-    sd_p = (se[:, :, None] * sigmas[:, None, :]) * inv_tot_sd_g
-    phi_a = np.exp(-0.5 * np.minimum(arg_g * arg_g, 700.0)) / math.sqrt(2.0 * math.pi)
-    mills_pos = np.where(arg_g > -8.0, phi_a / np.maximum(ndtr(arg_g), 1e-300), -arg_g)
-    mills_neg = np.where(-arg_g > -8.0, phi_a / np.maximum(ndtr(-arg_g), 1e-300), arg_g)
-    post_p = mu_p + sd_p * mills_pos
-    post_m = mu_p - sd_p * mills_neg
-    eb_post = (
-        np.sum(resp[:, :, 1 : 1 + n_grid] * post_p, axis=2)
-        + np.sum(resp[:, :, 1 + n_grid :] * post_m, axis=2)
-    )
+    eb_post = x * np.sum(resp[:, :, 1:] * shrink_g, axis=2)
     pi0_opt = pi[:, 0]
     if squeeze:
         return float(c_opt[0]), float(pi0_opt[0]), eb_post[0]
