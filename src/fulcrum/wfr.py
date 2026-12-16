@@ -1,10 +1,10 @@
-"""Gated Normal-Bundle Macro-WFR Pullback for unintegrated condition/batch shifts."""
+"""Smooth Continuous Normal-Bundle Macro-WFR Pullback with James-Stein Empirical-Bayes Shrinkage."""
 from __future__ import annotations
 import math
 import numpy as np
 from scipy.cluster.hierarchy import linkage, fcluster
 from scipy.spatial.distance import pdist
-from .quantize import QuantizedManifold, _mp_median
+from .quantize import QuantizedManifold
 
 
 def normal_bundle_macro_wfr_pullback(
@@ -13,34 +13,32 @@ def normal_bundle_macro_wfr_pullback(
     eigvals_L: np.ndarray,
     eigvecs_L: np.ndarray,
     tau_comp: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Lagrangian Normal-Bundle Macro-WFR Pullback:
-      1. Macro-lineage resolution M_macro = round(tr(exp(-tau_comp * L))).
-      2. Label-blind within-donor Voronoi-midpoint cone radius: r_cut = 0.5 * d_inter^{within-donor}.
-      3. Macro-level KL-Unbalanced Optimal Transport (WFR Sinkhorn, O(D * M_macro^2) < 1 ms).
-      4. Support-disjointness gated normal-bundle projection: pulls back ONLY rigid cross-donor
-         displacements exceeding 1 within-donor SD in the normal bundle N_c M, preserving tangential
-         continuous DA gradients and within-cluster rare subpopulations with zero distortion!
+    Smooth, continuous Lagrangian Normal-Bundle Macro-WFR Pullback:
+      1. Macro-lineage partition at effective spectral rank M_macro = round(tr(exp(-tau_comp * L))).
+      2. Pure smooth KL-Unbalanced Optimal Transport (WFR Sinkhorn) with marginal penalty
+         tau_kl = (0.5 * d_inter)^2 and entropic scale eps = median(leaf_iso_vars) — zero hard cost cliffs.
+      3. Exact smooth barycentric displacement v_disp = A_{d,c} - (Pi_j @ ref_C) / sum(Pi_j),
+         softly projected onto the normal bundle via continuous spectral ridge filter
+         w_norm(lam_k) = 1 / (1 + max(lam_k / lam_med - 1, 0)) (zero hard eigenvalue cutoffs!).
+      4. Smooth positive-part James-Stein Empirical-Bayes shrinkage weight:
+           w_WFR = (1 - nu_{d,c}) * max(0, 1 - (K_eff * dir_var / n_{d,c}) / ||v_perp||^2) * (1 - exp(-||v_perp||^2 / (2 * dir_var)))
+         applied continuously to all donors (zero binary threshold or double-veto cliff).
 
-    Returns: (Z_aligned, cell_birth_index, cell_normal_disp, did_align)
+    Returns: (Z_aligned, cell_birth_index, cell_normal_disp)
     """
-    Z64 = np.asarray(Z, dtype=np.float64)
-    N, K = Z64.shape
+    N, K = Z.shape
     D = len(qm.donor_names)
     M = len(qm.leaf_masses)
     if M < 2 or D < 2:
-        return Z64, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64), False
+        return Z, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
 
     R_comp = float(np.sum(np.exp(-tau_comp * eigvals_L)))
-    M_macro = int(np.clip(round(R_comp), 2, min(M, 64)))
+    M_macro = int(np.clip(round(R_comp), 2, M))
 
     if M_macro < M:
-        spec_coords = eigvecs_L * np.exp(-0.5 * tau_comp * eigvals_L)[None, :]
-        keep_d = np.exp(-0.5 * tau_comp * eigvals_L) > 0.05
-        if not np.any(keep_d):
-            keep_d[0] = True
-        Z_spec = spec_coords[:, keep_d]
+        Z_spec = eigvecs_L * np.exp(-0.5 * tau_comp * eigvals_L)[None, :]
         Z_spec = Z_spec / np.maximum(np.linalg.norm(Z_spec, axis=1, keepdims=True), 1e-12)
         Z_link = linkage(pdist(Z_spec), method="ward")
         leaf_macro = fcluster(Z_link, t=M_macro, criterion="maxclust") - 1
@@ -49,154 +47,127 @@ def normal_bundle_macro_wfr_pullback(
         M_macro = M
 
     cell_macro = leaf_macro[qm.cell_leaf_hard]
-    # Fast O(N) grouping by donor
     d_order = np.argsort(qm.donor_codes, kind="mergesort")
     d_sorted = qm.donor_codes[d_order]
     d_starts = np.searchsorted(d_sorted, np.arange(D), side="left")
     d_ends = np.searchsorted(d_sorted, np.arange(D), side="right")
 
-    donor_macro_centroids, donor_macro_masses, donor_macro_ids, donor_macro_tangents, donor_macro_covs = {}, {}, {}, {}, {}
-    within_inter_dists = []
+    donor_cents: dict[int, np.ndarray] = {}
+    donor_masses: dict[int, np.ndarray] = {}
+    donor_ids: dict[int, np.ndarray] = {}
+    donor_counts_mc: dict[int, np.ndarray] = {}
+    within_inter_dists: list[float] = []
+    ref_c_sum = np.zeros((M_macro, K), dtype=np.float64)
+    ref_m_sum = np.zeros(M_macro, dtype=np.float64)
+    c_sums = [np.zeros((K, K), dtype=np.float64) for _ in range(M_macro)]
+    w_sums = np.zeros(M_macro, dtype=np.float64)
 
     for d in range(D):
         s_i, e_i = int(d_starts[d]), int(d_ends[d])
         nd = e_i - s_i
-        if nd < 4:
+        if nd == 0:
             continue
         idx_d = d_order[s_i:e_i]
-        Z_d = Z64[idx_d]
         cm_d = cell_macro[idx_d]
-        present_c, cents, masses, tangs, covs = [], [], [], [], []
-        min_nc = max(3, int(0.005 * nd))
-        for c in range(M_macro):
-            mc = cm_d == c
-            nc = int(np.sum(mc))
-            if nc < min_nc:
-                continue
-            Zc = Z_d[mc]
-            mu_c = np.mean(Zc, axis=0)
-            present_c.append(c)
+        counts_c = np.bincount(cm_d, minlength=M_macro)
+        nz_c = np.where(counts_c > 0)[0]
+        if len(nz_c) == 0:
+            continue
+
+        ord_c = np.argsort(cm_d, kind="mergesort")
+        cm_s = cm_d[ord_c]
+        idx_s = idx_d[ord_c]
+        c_starts = np.searchsorted(cm_s, nz_c, side="left")
+        c_ends = np.searchsorted(cm_s, nz_c, side="right")
+
+        w_cell = 1.0 / (float(D) * float(nd))
+        present_c, cents, masses, ncs = [], [], [], []
+        for k_idx, c in enumerate(nz_c):
+            cs, ce = int(c_starts[k_idx]), int(c_ends[k_idx])
+            nc = ce - cs
+            Zc = np.asarray(Z[idx_s[cs:ce]], dtype=np.float64)
+            s_z = np.sum(Zc, axis=0)
+            ci = int(c)
+            ref_c_sum[ci] += w_cell * s_z
+            ref_m_sum[ci] += w_cell * float(nc)
+            mu_c = s_z / float(nc)
+            w_dc = float(nc) / float(nd)
+            if nc >= 2:
+                Xc = Zc - mu_c
+                c_sums[ci] += w_dc * ((Xc.T @ Xc) / float(nc - 1))
+                w_sums[ci] += w_dc
+            present_c.append(ci)
             cents.append(mu_c)
-            masses.append(nc / float(nd))
-            X_c = Zc - mu_c
-            cov_c = (X_c.T @ X_c) / max(nc - 1, 1)
-            covs.append(cov_c)
-            if nc > 4:
-                ev, evec = np.linalg.eigh(cov_c)
-                ev = np.maximum(ev, 0.0)
-                pos = ev[ev > 1e-10 * max(float(ev[-1]), 1e-12)]
-                if len(pos) > 1:
-                    gam = len(pos) / max(float(nc), 1.0)
-                    mp_edge = ((1.0 + math.sqrt(gam)) ** 2) * (float(np.median(pos)) / _mp_median(gam))
-                    tang_mask = ev > mp_edge
-                    if np.all(tang_mask) and K > 1:
-                        tang_mask[0] = False
-                    tangs.append(evec[:, tang_mask])
-                else:
-                    tangs.append(np.zeros((K, 0), dtype=np.float64))
-            else:
-                tangs.append(np.zeros((K, 0), dtype=np.float64))
+            masses.append(w_dc)
+            ncs.append(nc)
 
         if len(cents) >= 2:
-            C_arr = np.vstack(cents)
-            dmat = np.linalg.norm(C_arr[:, None, :] - C_arr[None, :, :], axis=2)
-            np.fill_diagonal(dmat, np.inf)
-            within_inter_dists.extend(np.min(dmat, axis=1).tolist())
-
-        donor_macro_ids[d] = np.array(present_c, dtype=np.int32)
-        donor_macro_centroids[d] = np.vstack(cents) if cents else np.zeros((0, K))
-        donor_macro_masses[d] = np.array(masses, dtype=np.float64)
-        donor_macro_tangents[d] = tangs
-        donor_macro_covs[d] = covs
+            dists = pdist(np.vstack(cents))
+            within_inter_dists.extend(dists[dists > 1e-8].tolist())
+        donor_cents[d] = np.vstack(cents)
+        donor_masses[d] = np.array(masses, dtype=np.float64)
+        donor_ids[d] = np.array(present_c, dtype=np.int32)
+        donor_counts_mc[d] = np.array(ncs, dtype=np.int64)
 
     if len(within_inter_dists) == 0:
-        return Z64, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64), False
+        return Z, np.zeros(N, dtype=np.float64), np.zeros(N, dtype=np.float64)
 
-    # Build well-conditioned pooled within-donor covariance AND pooled tangent basis U_tang_pooled[c] per macro-cluster c!
-    # Using the pooled macro-cluster tangent space ensures within-macro-cluster subcluster mixture differences
-    # (which lie inside the pooled cluster support) project to ZERO in the normal bundle!
-    pooled_cov = {}
-    pooled_iso = {}
-    pooled_tang = {}
+    # Pooled within-donor covariance & continuous spectral normal-bundle filter P_perp[c]
+    pooled_cov: dict[int, np.ndarray] = {}
+    normal_proj: dict[int, tuple[np.ndarray, float]] = {}
+    global_iso = max(float(np.median(qm.leaf_iso_vars)), 1e-12)
     for c in range(M_macro):
-        c_sum = np.zeros((K, K), dtype=np.float64)
-        w_sum = 0.0
-        n_tot_c = 0
-        for d in donor_macro_ids:
-            pres_d = donor_macro_ids[d]
-            hits = np.where(pres_d == c)[0]
-            if len(hits) > 0:
-                jl = int(hits[0])
-                w_dc = float(donor_macro_masses[d][jl])
-                c_sum += w_dc * donor_macro_covs[d][jl]
-                w_sum += w_dc
-                n_tot_c += int(round(w_dc * float(qm.donor_counts[d])))
-        if w_sum > 1e-12:
-            pc = 0.5 * (c_sum + c_sum.T) / w_sum
-            pooled_cov[c] = pc
-            pooled_iso[c] = max(float(np.trace(pc)) / max(K, 1), 1e-6)
-            # Extract pooled macro-cluster tangent subspace via PR-MP edge on pooled_cov
-            ev, evec = np.linalg.eigh(pc)
-            ev = np.maximum(ev, 0.0)
-            pos = ev[ev > 1e-10 * max(float(ev[-1]), 1e-12)]
-            if len(pos) > 1 and n_tot_c > 4:
-                gam = len(pos) / max(float(n_tot_c), 1.0)
-                mp_edge = ((1.0 + math.sqrt(gam)) ** 2) * (float(np.median(pos)) / _mp_median(gam))
-                tmask = ev > mp_edge
-                if np.all(tmask) and K > 1:
-                    tmask[0] = False
-                pooled_tang[c] = evec[:, tmask]
-            else:
-                pooled_tang[c] = np.zeros((K, 0), dtype=np.float64)
+        if float(w_sums[c]) > 1e-12:
+            pc = 0.5 * (c_sums[c] + c_sums[c].T) / float(w_sums[c])
+        else:
+            pc = global_iso * np.eye(K, dtype=np.float64)
+        pooled_cov[c] = pc
+        ev, evec = np.linalg.eigh(pc)
+        ev = np.maximum(ev, 0.0)
+        lam_med = max(float(np.median(ev)), global_iso * 1e-6)
+        # Smooth continuous normal-bundle weight: 1 on bulk directions (lam <= lam_med), smoothly decaying as lam_med / lam on tangent axes
+        w_n = 1.0 / (1.0 + np.maximum(ev / lam_med - 1.0, 0.0))
+        P_n = (evec * w_n[None, :]) @ evec.T
+        k_eff = max(float(np.sum(w_n * w_n)), 1.0)
+        normal_proj[c] = (P_n, k_eff)
 
     d_inter = float(np.median(within_inter_dists))
     r_cut = 0.5 * d_inter
-    eps_wfr = max(float(np.median(qm.leaf_iso_vars)), 1e-4)
+    eps_wfr = max(global_iso, 1e-12)
 
-    ref_cents = np.zeros((M_macro, K), dtype=np.float64)
-    ref_masses = np.zeros(M_macro, dtype=np.float64)
-    for c in range(M_macro):
-        mc = cell_macro == c
-        if np.any(mc):
-            wc = qm.cell_weights[mc]
-            ms = float(np.sum(wc))
-            if ms > 1e-12:
-                ref_cents[c] = (wc @ Z64[mc]) / ms
-                ref_masses[c] = ms
-    active_ref = ref_masses > 1e-12
-    ref_C = ref_cents[active_ref]
-    ref_w = ref_masses[active_ref]
-    ref_w /= np.sum(ref_w)
+    active_ref = ref_m_sum > 1e-12
+    ref_C = ref_c_sum[active_ref] / ref_m_sum[active_ref][:, None]
+    ref_w = ref_m_sum[active_ref]
+    ref_w = ref_w / np.sum(ref_w)
     M_ref = len(ref_w)
 
     tau_kl = r_cut * r_cut
     rho = tau_kl / (tau_kl + eps_wfr)
 
-    Z_aligned = None
+    Z_aligned = np.array(Z, dtype=np.float64, copy=True)
     cell_birth = np.zeros(N, dtype=np.float64)
     cell_ndisp = np.zeros(N, dtype=np.float64)
-    did_align = False
 
     for d in range(D):
-        if d not in donor_macro_centroids or len(donor_macro_centroids[d]) == 0:
+        if d not in donor_cents or len(donor_cents[d]) == 0:
             continue
-        A_C = donor_macro_centroids[d]
-        a_w = donor_macro_masses[d]
+        A_C = donor_cents[d]
+        a_w = donor_masses[d]
         a_w = a_w / max(float(np.sum(a_w)), 1e-12)
         J = len(a_w)
 
+        # Pure smooth KL-UOT (WFR) Gibbs kernel: zero hard 1e6 cost cliff!
         D2 = np.sum((A_C[:, None, :] - ref_C[None, :, :]) ** 2, axis=2)
-        cost = np.where(D2 < (d_inter ** 2), D2, 1e6 * (d_inter ** 2))
-        K_mat = np.exp(-np.minimum(cost / max(eps_wfr, 1e-6), 500.0))
+        K_mat = np.exp(-np.minimum(D2 / eps_wfr, 500.0))
 
         u = np.ones(J, dtype=np.float64)
         v = np.ones(M_ref, dtype=np.float64)
-        for _ in range(40):
+        for _ in range(80):
             Kv = np.maximum(K_mat @ v, 1e-300)
             u_new = (a_w / Kv) ** rho
             Ktu = np.maximum(K_mat.T @ u_new, 1e-300)
             v_new = (ref_w / Ktu) ** rho
-            if np.max(np.abs(u_new - u)) / max(float(np.max(u)), 1e-12) < 1e-6:
+            if np.max(np.abs(u_new - u)) / max(float(np.max(u)), 1e-12) < 1e-7:
                 u, v = u_new, v_new
                 break
             u, v = u_new, v_new
@@ -207,53 +178,41 @@ def normal_bundle_macro_wfr_pullback(
 
         idx_d = d_order[int(d_starts[d]) : int(d_ends[d])]
         cm_d = cell_macro[idx_d]
-        pres_ids = donor_macro_ids[d]
-        tangs_d = donor_macro_tangents[d]
-        covs_d = donor_macro_covs[d]
+        pres_ids = donor_ids[d]
+        ncs_d = donor_counts_mc[d]
+
+        ord_c = np.argsort(cm_d, kind="mergesort")
+        cm_s = cm_d[ord_c]
+        idx_s = idx_d[ord_c]
+        c_starts = np.searchsorted(cm_s, pres_ids, side="left")
+        c_ends = np.searchsorted(cm_s, pres_ids, side="right")
 
         for j_local, c_id in enumerate(pres_ids):
-            sel = idx_d[cm_d == c_id]
+            sel = idx_s[int(c_starts[j_local]) : int(c_ends[j_local])]
             if len(sel) == 0:
                 continue
-            # Always record continuous unmatched birth index nu_j in [0, 1] before pullback gates!
             cell_birth[sel] = nu_j[j_local]
-            if pi_row[j_local] <= 1e-12:
+            if pi_row[j_local] <= 1e-30:
                 continue
-            # Use sharp dominant transport target ref_C[k*] to prevent entropic Sinkhorn blurring
-            # across unrelated adjacent clusters from creating fake displacement on aligned embeddings!
-            k_star = int(np.argmax(Pi[j_local]))
-            target_j = ref_C[k_star]
+            # Exact smooth continuous WFR barycentric target (zero hard argmax discontinuity!)
+            target_j = (Pi[j_local] @ ref_C) / pi_row[j_local]
             v_disp = A_C[j_local] - target_j
-            # Project out the POOLED within-donor tangent space of macro-cluster c (never single-donor noise!)
-            U_tang = pooled_tang.get(int(c_id), tangs_d[j_local])
-            v_perp = v_disp - U_tang @ (U_tang.T @ v_disp) if U_tang.shape[1] > 0 else v_disp
-            norm_perp = float(np.linalg.norm(v_perp))
-            if norm_perp <= 1e-12:
+            P_n, k_eff = normal_proj[int(c_id)]
+            v_perp = P_n @ v_disp
+            norm2_perp = float(np.dot(v_perp, v_perp))
+            if norm2_perp <= 1e-18:
                 continue
-            # Joint geometric + exact multivariate Laurent-Massart chi2_{K_perp} normal-bundle gate:
-            # Under H0 (no rigid shift), n_dc * ||v_perp||^2 / dir_var ~ chi2_{K_perp} (mean = K_perp).
-            # Requiring both (1) geometric support separation ||v_perp|| > dir_sd AND
-            # (2) Q > K_perp + 2*sqrt(K_perp*x) + 2*x (x = log(D * M_macro / 0.05), Laurent-Massart 2000)
-            # eliminates false did_align on small-n aligned null clusters while preserving 100% detection of true shifts!
-            u_perp = v_perp / norm_perp
-            pc = pooled_cov.get(int(c_id), covs_d[j_local])
-            iso_c = pooled_iso.get(int(c_id), max(float(np.trace(pc)) / max(K, 1), 1e-6))
-            dir_var = max(float(u_perp @ pc @ u_perp), float(u_perp @ covs_d[j_local] @ u_perp), iso_c)
-            dir_sd = math.sqrt(max(dir_var, 1e-8))
-            n_dc = len(sel)
-            k_perp = max(K - int(U_tang.shape[1]), 1)
-            x_lm = math.log(max(float(D * M_macro) / 0.05, 2.0))
-            q_stat = float(n_dc) * (norm_perp * norm_perp) / max(dir_var, 1e-8)
-            q_thresh = float(k_perp) + 2.0 * math.sqrt(float(k_perp) * x_lm) + 2.0 * x_lm
-            if (norm_perp <= dir_sd) or (q_stat <= q_thresh):
-                continue
-            pull = (1.0 - nu_j[j_local]) * v_perp
-            if Z_aligned is None:
-                Z_aligned = Z64.copy()
-            Z_aligned[sel] -= pull[None, :]
-            cell_ndisp[sel] = float(np.linalg.norm(pull))
-            did_align = True
+            u_perp = v_perp / math.sqrt(norm2_perp)
+            dir_var = max(float(u_perp @ pooled_cov[int(c_id)] @ u_perp), global_iso * 1e-6)
+            # Smooth positive-part James-Stein Empirical-Bayes shrinkage weight (zero binary gate!)
+            noise_var = (k_eff * dir_var) / max(float(ncs_d[j_local]), 1.0)
+            # Smooth product of James-Stein statistical shrinkage and Gaussian support non-overlap (1 - exp(-d^2 / (2*sigma^2))):
+            # Preserves overlapping within-lineage subtype composition shifts while smoothly pulling back disjoint rigid shifts!
+            non_overlap = 1.0 - math.exp(-0.5 * norm2_perp / max(dir_var, 1e-12))
+            w_js = (1.0 - float(nu_j[j_local])) * max(0.0, 1.0 - noise_var / norm2_perp) * non_overlap
+            if w_js > 0.0:
+                pull = w_js * v_perp
+                Z_aligned[sel] -= pull[None, :]
+                cell_ndisp[sel] = float(np.linalg.norm(pull))
 
-    if Z_aligned is None:
-        return Z64, cell_birth, cell_ndisp, False
-    return Z_aligned, cell_birth, cell_ndisp, did_align
+    return Z_aligned, cell_birth, cell_ndisp

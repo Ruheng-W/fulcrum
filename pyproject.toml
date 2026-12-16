@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fulcrum-sc"
-version = "0.3.0"
-description = "Parameter-free continuous manifold differential abundance and transcriptional state-shift testing for single-cell genomics"
+version = "0.4.0"
+description = "Zero-tuning continuous manifold differential abundance and transcriptional state-shift testing for single-cell genomics"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
