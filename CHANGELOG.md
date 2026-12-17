@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.1 (2026-12-17)
+
+- Fixed within-block cluster leverage overcounting (`G_mat @ h_full`) and within-block orthogonal rotation collapse when `block_key` fixed effects are included in `X0` (#2, @birnayt). Unblocked runs remain bit-exact vs. v0.6.0.
+
 ## v0.6.0
 
 All numbers come from the locked v0.6.0 benchmark suite (27/27 CPU and CUDA tests passing). Comparisons are against v0.5.1.

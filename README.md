@@ -103,7 +103,7 @@ All numbers come from the locked v0.6.0 benchmark suite (27/27 CPU and CUDA test
 
 ### Calibration and compositional closure
 
-![Fulcrum v0.6.0 Calibration and Closure](figures/fig1_calibration_and_closure.png)
+![Fulcrum v0.6.1 Calibration and Closure](figures/fig1_calibration_and_closure.png)
 
 | Null design (α = 0.05) | False-positive runs |
 |---|---:|
@@ -129,7 +129,7 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 
 ### Power and abundance vs state decomposition
 
-![Fulcrum v0.6.0 Power and Decomposition](figures/fig2_power_and_decomposition.png)
+![Fulcrum v0.6.1 Power and Decomposition](figures/fig2_power_and_decomposition.png)
 
 | Benchmark (10 seeds Fulcrum, 3 others) | Metric | **Fulcrum** | Milo (k=30) | Milo (k=100) | CNA | PB-DESeq2 |
 |---|---|---:|---:|---:|---:|---:|
@@ -144,7 +144,7 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 
 ### Held-out clinical atlases and scale
 
-![Fulcrum v0.6.0 Clinical Atlases and 10M Scaling](figures/fig3_clinical_and_scale.png)
+![Fulcrum v0.6.1 Clinical Atlases and 10M Scaling](figures/fig3_clinical_and_scale.png)
 
 | Cohort | Cells, samples | DA time (GPU) | Main findings | Shuffled null |
 |---|---|---:|---|---:|
