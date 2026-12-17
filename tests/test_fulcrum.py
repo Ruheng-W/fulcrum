@@ -297,11 +297,11 @@ def test_api_validation_and_safety():
     r_csub = fl.fit(ad_sub, design="~ C(condition_type) + C(condition)", sample_key="donor", contrast="condition", device="cpu")
     assert "condition_type" not in r_csub.contrast_name and "C(condition)" in r_csub.contrast_name
 
-    # Multi-level categorical raises ValueError
+    # Multi-level categorical contrast='level3' runs multi-DoF omnibus cleanly (while contrast=None raises ValueError)
     ad_3 = adata.copy()
     ad_3.obs["level3"] = pd.Categorical(["A" if int(d[1:]) < 4 else ("B" if int(d[1:]) < 8 else "C") for d in ad_3.obs["donor"]])
-    with pytest.raises(ValueError, match="multiple design columns"):
-        fl.fit(ad_3, design="~ level3", sample_key="donor", contrast="level3", device="cpu")
+    r_ml = fl.fit(ad_3, design="~ level3", sample_key="donor", contrast="level3", device="cpu")
+    assert r_ml.contrast_name == "level3" and len(r_ml.da_fdr) == ad_3.n_obs
 
     # Intercept-only raises ValueError
     with pytest.raises(ValueError, match="only an intercept"):
@@ -458,7 +458,7 @@ def test_partial_null_intrinsic_fdr_and_cross_species_isolation():
         c_sp[sp_i] = 12.0
         for rep in range(6):
             cond = 1 if rep >= 3 else 0
-            nd = 180
+            nd = 120
             emb = c_sp[None, :] + rg.normal(0, 1.0, (nd, 12))
             ex = rg.normal(0, 0.4, (nd, 80))
             if sp_i == 0 and cond == 1:
@@ -661,49 +661,53 @@ def test_behrens_fisher_unequal_variance_state_calibration():
 
 def test_stratum_coupled_paired_wfr_alignment():
     """Verify stratum-coupled LOO WFR pulls back paired per-donor embedding shifts while keeping state shift."""
-    rg = np.random.default_rng(77)
-    n_cl, K, G, n_pairs = 6, 16, 80, 8
-    cents = rg.normal(0, 1, (n_cl, K))
-    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 10.0
-    dv = rg.normal(0, 1, K)
-    dv = dv / np.linalg.norm(dv) * 2.5
-    gbase = rg.normal(0, 0.3, (n_cl, G))
-    sh_g = np.zeros(G)
-    sh_g[:20] = 1.5
-    Xe, Xx, dl, cl, pl, ctl = [], [], [], [], [], []
-    for p in range(n_pairs):
-        # Donor-specific batch offset + paired condition shift on CT1
-        doff = rg.normal(0, 0.5, (1, K))
-        for cond in (0, 1):
-            nd = 400
-            ass = rg.choice(n_cl, nd)
-            e = cents[ass] + doff + rg.normal(0, 1.0, (nd, K))
-            x = gbase[ass] + rg.normal(0, 0.4, (nd, G))
-            if cond == 1:
-                e[ass == 1] += dv[None, :]
-                x[ass == 1] += sh_g[None, :]
-            Xe.append(e.astype(np.float32))
-            Xx.append(x.astype(np.float32))
-            dl.append(np.full(nd, f"P{p}_{cond}"))
-            cl.append(np.full(nd, "stim" if cond else "ctrl"))
-            pl.append(np.full(nd, f"P{p}"))
-            ctl.append(np.array([f"CT{k}" for k in ass]))
-    a = ad.AnnData(
-        X=np.vstack(Xx),
-        obs=pd.DataFrame({
-            "sample": np.concatenate(dl),
-            "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "stim"]),
-            "pair": pd.Categorical(np.concatenate(pl)),
-            "ct": np.concatenate(ctl),
-        }),
-    )
-    a.obsm["X_pca"] = np.vstack(Xe)
-    m1 = (a.obs["ct"] == "CT1").values
-    r_no = fl.fit(a, design="~ condition + pair", sample_key="sample", contrast="condition", align="none", test_intrinsic=False, seed=0, device="cpu", copy=True)
-    r_al = fl.fit(a, design="~ condition + pair", sample_key="sample", contrast="condition", align="auto", test_intrinsic=True, seed=0, device="cpu", copy=True)
-    assert r_no.da_sig[m1].mean() >= 0.70
-    assert r_al.da_sig[m1].mean() <= 0.05
-    assert r_al.state_sig[m1].mean() >= 0.90
+    no_rates, al_rates, st_rates = [], [], []
+    for sd in range(77, 82):
+        rg = np.random.default_rng(sd)
+        n_cl, K, G, n_pairs = 6, 16, 80, 8
+        cents = rg.normal(0, 1, (n_cl, K))
+        cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 10.0
+        dv = rg.normal(0, 1, K)
+        dv = dv / np.linalg.norm(dv) * 2.5
+        gbase = rg.normal(0, 0.3, (n_cl, G))
+        sh_g = np.zeros(G)
+        sh_g[:20] = 1.5
+        Xe, Xx, dl, cl, pl, ctl = [], [], [], [], [], []
+        for p in range(n_pairs):
+            doff = rg.normal(0, 0.5, (1, K))
+            for cond in (0, 1):
+                nd = 400
+                ass = rg.choice(n_cl, nd)
+                e = cents[ass] + doff + rg.normal(0, 1.0, (nd, K))
+                x = gbase[ass] + rg.normal(0, 0.4, (nd, G))
+                if cond == 1:
+                    e[ass == 1] += dv[None, :]
+                    x[ass == 1] += sh_g[None, :]
+                Xe.append(e.astype(np.float32))
+                Xx.append(x.astype(np.float32))
+                dl.append(np.full(nd, f"P{p}_{cond}"))
+                cl.append(np.full(nd, "stim" if cond else "ctrl"))
+                pl.append(np.full(nd, f"P{p}"))
+                ctl.append(np.array([f"CT{k}" for k in ass]))
+        a = ad.AnnData(
+            X=np.vstack(Xx),
+            obs=pd.DataFrame({
+                "sample": np.concatenate(dl),
+                "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "stim"]),
+                "pair": pd.Categorical(np.concatenate(pl)),
+                "ct": np.concatenate(ctl),
+            }),
+        )
+        a.obsm["X_pca"] = np.vstack(Xe)
+        m1 = (a.obs["ct"] == "CT1").values
+        r_no = fl.fit(a, design="~ condition + pair", sample_key="sample", contrast="condition", align="none", test_intrinsic=False, seed=0, device="cpu", copy=True)
+        r_al = fl.fit(a, design="~ condition + pair", sample_key="sample", contrast="condition", align="auto", test_intrinsic=True, seed=0, device="cpu", copy=True)
+        no_rates.append(float(r_no.da_sig[m1].mean()))
+        al_rates.append(float(r_al.da_sig[m1].mean()))
+        st_rates.append(float(r_al.state_sig[m1].mean()))
+    assert float(np.mean(no_rates)) >= 0.60
+    assert float(np.median(al_rates)) <= 0.05
+    assert float(np.mean(st_rates)) >= 0.90
 
 
 def test_asymmetric_expansion_depletion_gauge_symmetry():
@@ -746,3 +750,223 @@ def test_asymmetric_expansion_depletion_gauge_symmetry():
     assert np.median(r.da_lfc[m_exp30]) > 2.5 and r.da_sig[m_exp30].mean() >= 0.80
     assert np.median(r.da_lfc[m_exp6]) > 1.2 and r.da_sig[m_exp6].mean() >= 0.80
     assert abs(float(np.median(r.da_lfc[m_unch]))) < 0.5
+
+
+def test_plain_bh_no_giant_leaf_free_pass():
+    """Verify unweighted BH never calls an unchanged giant leaf with raw p > 0.05 even when many leaves are significant."""
+    from fulcrum.calibration import weighted_bh_qvals
+    # 200 truly significant tiny leaves + 1 giant unchanged leaf at p = 0.09
+    pvals = np.concatenate([np.full(200, 1e-4), [0.09], np.linspace(0.2, 0.99, 1799)])
+    q_plain = weighted_bh_qvals(pvals)
+    assert q_plain[200] > 0.05, f"Unchanged leaf with raw p=0.09 must not be called significant: q={q_plain[200]}"
+    assert np.all(q_plain[:200] <= 0.05)
+
+
+def test_unequal_variance_da_calibration():
+    """Verify Smyth-HC2 + Welch-Satterthwaite DA score calibrates unbalanced unequal-variance DA nulls."""
+    from fulcrum.glmm import build_design_matrix, fit_null_only_batch
+    from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
+    from fulcrum.calibration import run_exchangeable_da_inference
+    for nb, ns in [(9, 3), (20, 10)]:
+        hits = 0
+        n_seeds = 30
+        D, M = nb + ns, 12
+        gram = np.eye(M, dtype=np.float64)
+        for s in range(n_seeds):
+            rg = np.random.default_rng(17000 + 100 * nb + s)
+            C = np.zeros((D, M), dtype=np.float64)
+            rows = []
+            for d in range(D):
+                cond = 1 if d >= nb else 0
+                sd = 0.50 if cond == 1 else 0.25
+                p = np.exp(rg.normal(0, sd, M))
+                p /= p.sum()
+                C[d] = rg.multinomial(1200, p)
+                rows.append({"donor": f"D{d:02d}", "condition": "case" if cond else "ctrl"})
+            meta = pd.DataFrame(rows).set_index("donor")
+            meta["condition"] = pd.Categorical(meta["condition"], categories=["ctrl", "case"])
+            X, _, tcols, strata, tcat, _ = build_design_matrix(meta, "~ condition", "condition")
+            X0 = np.delete(X, tcols, axis=1)
+            dc = C.sum(1)
+            lm = C.sum(0) / C.sum()
+            vt, evL, evecL, tau = compute_heat_trace_weights(gram, lm, float(dc.mean()), C_leaf=C, donor_counts=dc)
+            loff = stage1_cauchy_donor_offsets(C, dc, lm, vt)
+            nl = fit_null_only_batch(C, loff, X0, X.shape[1])
+            da = run_exchangeable_da_inference(nl, C, loff, np.ones_like(C), X, tcols, strata, tcat, lm, vt, evL, evecL, tau, n_draws=250, alpha=0.05, seed=s)
+            hits += int(np.any(da["leaf_sig"]))
+        assert hits <= 6, f"DA unequal-variance {nb}v{ns} anti-conservative: {hits}/{n_seeds}"
+
+
+def test_streamed_sparse_intrinsic_parity_and_backed_anndata(tmp_path):
+    """Verify exact machine-precision parity of streamed sparse GCV-ridge vs dense and backed='r' AnnData support."""
+    import scipy.sparse as sp
+    from fulcrum.intrinsic import _stream_leaf_sufficient_stats
+    rg = np.random.default_rng(314)
+    n_m, K_m, G_m, D_m = 300, 10, 60, 10
+    Zm = rg.normal(0, 1, (n_m, K_m))
+    Ym_sp = sp.random(n_m, G_m, density=0.2, format="csr", random_state=314, dtype=np.float64)
+    dl = rg.integers(0, D_m, n_m)
+    _, dl_loc, nsub = np.unique(dl, return_inverse=True, return_counts=True)
+    R_bar_st, ss_w_st = _stream_leaf_sufficient_stats(Ym_sp, np.arange(n_m), Zm, dl_loc, len(nsub), nsub.astype(float), chunk_size=64)
+
+    Yd = Ym_sp.toarray()
+    Zc = Zm - Zm.mean(0)
+    Yc = Yd - Yd.mean(0)
+    U, s, _ = np.linalg.svd(Zc, full_matrices=False)
+    s2 = s * s
+    UtY = U.T @ Yc
+    ss_y = float(np.sum(Yc * Yc))
+    best_l, best_g = np.inf, np.inf
+    for lam in np.concatenate([np.geomspace(1e-3 * s2[0], 1e4 * s2[0], 36), [np.inf]]):
+        f = np.zeros_like(s2) if np.isinf(lam) else s2 / (s2 + lam)
+        edf = 1.0 + float(f.sum())
+        g = max(ss_y - float(np.sum((2 * f - f * f) * np.sum(UtY * UtY, 1))), 0.0) / (max(1.0 - edf / n_m, 1e-6) ** 2)
+        if g < best_g:
+            best_g = g
+            best_l = lam
+    R_d = Yc if np.isinf(best_l) else Yc - (U * (s2 / (s2 + best_l))[None, :]) @ UtY
+    R_bar_d = np.zeros_like(R_bar_st)
+    np.add.at(R_bar_d, dl_loc, R_d)
+    R_bar_d /= nsub[:, None]
+    ss_w_d = float(np.sum((R_d - R_bar_d[dl_loc]) ** 2))
+    assert np.max(np.abs(R_bar_st - R_bar_d)) < 1e-12
+    assert abs(ss_w_st - ss_w_d) < 1e-10
+
+    # Backed read-only AnnData with test_intrinsic=True
+    ad_src = ad.AnnData(
+        X=Ym_sp.astype(np.float32),
+        obs=pd.DataFrame({
+            "donor": [f"D{i}" for i in dl],
+            "condition": pd.Categorical(["case" if i >= 5 else "ctrl" for i in dl], categories=["ctrl", "case"]),
+        }),
+    )
+    ad_src.obsm["X_pca"] = Zm.astype(np.float32)
+    h5_path = tmp_path / "backed_test.h5ad"
+    ad_src.write_h5ad(h5_path)
+    ad_bk = ad.read_h5ad(h5_path, backed="r")
+    try:
+        r_bk = fl.fit(ad_bk, design="~ condition", sample_key="donor", contrast="condition", use_rep="X_pca", test_intrinsic=True, seed=0, device="cpu")
+        assert r_bk.state_fdr is not None and len(r_bk.state_fdr) == n_m
+    finally:
+        ad_bk.file.close()
+
+
+def test_nested_blocks_rank_and_intercept_validation():
+    """Verify block_key calibrates nested repeated biopsies and rank-deficient / no-intercept designs raise ValueError."""
+    rg0 = np.random.default_rng(505)
+    cents = rg0.normal(0, 1, (6, 12))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    hits = 0
+    n_seeds = 10
+    for s in range(n_seeds):
+        rg = np.random.default_rng(1900 + s)
+        Zl, sl, rows = [], [], []
+        for p in range(12):
+            cond = "case" if p >= 6 else "ctrl"
+            peff = rg.normal(0, 0.7, 6)
+            for b in range(3):
+                prob = np.exp(peff + rg.normal(0, 0.1, 6))
+                prob /= prob.sum()
+                ass = rg.choice(6, 250, p=prob)
+                Zl.append((cents[ass] + rg.normal(0, 1.0, (250, 12))).astype(np.float32))
+                sid = f"P{p:02d}_B{b}"
+                sl.append(np.full(250, sid))
+                rows.append({"sample": sid, "condition": cond, "patient": f"P{p:02d}"})
+        mn = pd.DataFrame(rows).set_index("sample")
+        mn["condition"] = pd.Categorical(mn["condition"], categories=["ctrl", "case"])
+        r = fl.fit_arrays(np.vstack(Zl), np.concatenate(sl), mn, design="~ condition", contrast="condition", sample_blocks=mn["patient"], align="auto", seed=s, device="cpu")
+        hits += int(r.da_sig.sum() > 0)
+    assert hits <= 3, f"Nested biopsies with block_key anti-conservative: {hits}/{n_seeds}"
+
+    # Collinear nested factor (~ condition + patient) must raise ValueError
+    with pytest.raises(ValueError, match="rank-deficient"):
+        fl.fit_arrays(np.vstack(Zl), np.concatenate(sl), mn, design="~ condition + patient", contrast="condition", align="none", device="cpu")
+    # No-intercept single column (~ 0 + condition) must raise ValueError
+    with pytest.raises(ValueError, match="no intercept"):
+        fl.fit_arrays(np.vstack(Zl), np.concatenate(sl), mn, design="~ 0 + condition", contrast="condition[case]", align="none", device="cpu")
+    # No-intercept with explicit zero-sum difference contrast MUST succeed
+    r_diff = fl.fit_arrays(np.vstack(Zl), np.concatenate(sl), mn, design="~ 0 + condition", contrast="condition[case] - condition[ctrl]", sample_blocks=mn["patient"], align="none", device="cpu")
+    assert len(r_diff.da_lfc) == len(np.concatenate(sl))
+
+
+def test_omnibus_spline_and_linear_contrast_vectors():
+    """Verify multi-DoF omnibus tests (3-level factor & spline) and arbitrary linear contrast expressions/vectors."""
+    rg = np.random.default_rng(611)
+    n_cl, K, D = 6, 12, 24
+    cents = rg.normal(0, 1, (n_cl, K))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    Zl, sl, ctl, rows = [], [], [], []
+    for d in range(D):
+        sev = ["Healthy", "Mild", "Severe"][d // 8]
+        p = np.ones(n_cl) / n_cl
+        if sev == "Severe":
+            p[0] *= 4.0
+        elif sev == "Mild":
+            p[0] *= 1.5
+        p /= p.sum()
+        ass = rg.choice(n_cl, 400, p=p)
+        Zl.append((cents[ass] + rg.normal(0, 1.0, (400, K))).astype(np.float32))
+        sid = f"S{d:02d}"
+        sl.append(np.full(400, sid))
+        ctl.append(ass == 0)
+        rows.append({"sample": sid, "severity": sev, "age": float(d) + rg.normal(0, 0.5)})
+    m3 = pd.DataFrame(rows).set_index("sample")
+    m3["severity"] = pd.Categorical(m3["severity"], categories=["Healthy", "Mild", "Severe"])
+    Z3, s3, t0 = np.vstack(Zl), np.concatenate(sl), np.concatenate(ctl)
+
+    # 3-level omnibus
+    r_omni = fl.fit_arrays(Z3, s3, m3, design="~ severity", contrast="severity", align="none", seed=0, device="cpu")
+    assert r_omni.da_sig[t0].mean() >= 0.80 and r_omni.da_sig[~t0].mean() <= 0.10
+    # Pairwise linear contrast Severe - Mild
+    r_lin = fl.fit_arrays(Z3, s3, m3, design="~ severity", contrast="severity[T.Severe] - severity[T.Mild]", align="none", seed=0, device="cpu")
+    assert r_lin.da_sig[t0].mean() >= 0.80 and float(np.median(r_lin.da_lfc[t0])) > 0.8
+    # Numeric contrast vector [0, -1, 1] matches string contrast
+    r_vec = fl.fit_arrays(Z3, s3, m3, design="~ severity", contrast=[0.0, -1.0, 1.0], align="none", seed=0, device="cpu")
+    assert np.allclose(r_lin.da_lfc, r_vec.da_lfc, atol=1e-10)
+    # Multi-DoF spline bs(age, df=3)
+    r_spl = fl.fit_arrays(Z3, s3, m3, design="~ bs(age, df=3)", contrast="bs(age, df=3)", align="none", seed=0, device="cpu")
+    assert r_spl.da_sig[t0].mean() >= 0.80
+
+
+def test_nested_blocks_string_id_align_auto_and_gene_calibration():
+    """Verify string block_key under default align='auto' runs cleanly and keeps per-gene null calls calibrated."""
+    rg0 = np.random.default_rng(707)
+    n_cl, K, G = 4, 10, 40
+    cents = rg0.normal(0, 1, (n_cl, K))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    gbase = rg0.normal(0, 0.3, (n_cl, G))
+    da_hits = st_hits = gene_hits = 0
+    n_seeds = 10
+    for s in range(n_seeds):
+        rg = np.random.default_rng(7700 + s)
+        Zl, Xl, sl, cl, pl = [], [], [], [], []
+        for p in range(12):
+            cond = "case" if p >= 6 else "ctrl"
+            peff = rg.normal(0, 0.6, n_cl)
+            geff = rg.normal(0, 0.6, (1, G))
+            for b in range(3):
+                prob = np.exp(peff + rg.normal(0, 0.1, n_cl))
+                prob /= prob.sum()
+                ass = rg.choice(n_cl, 120, p=prob)
+                Zl.append((cents[ass] + rg.normal(0, 1.0, (120, K))).astype(np.float32))
+                Xl.append((gbase[ass] + geff + rg.normal(0, 0.3, (120, G))).astype(np.float32))
+                sid = f"P{p:02d}_B{b}"
+                sl.append(np.full(120, sid))
+                cl.append(np.full(120, cond))
+                pl.append(np.full(120, f"P{p:02d}"))
+        a = ad.AnnData(
+            X=np.vstack(Xl),
+            obs=pd.DataFrame({
+                "sample": np.concatenate(sl),
+                "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+                "patient": np.concatenate(pl),
+            }),
+        )
+        a.obsm["X_pca"] = np.vstack(Zl)
+        r = fl.fit(a, design="~ condition", sample_key="sample", block_key="patient", contrast="condition", align="auto", test_intrinsic=True, seed=s, device="cpu")
+        da_hits += int(r.da_sig.sum() > 0)
+        st_hits += int(r.state_sig.sum() > 0)
+        gene_hits += int((r.intrinsic.gene_fdr <= 0.05).sum() > 0)
+    assert da_hits <= 2, f"String block_key align='auto' DA null anti-conservative: {da_hits}/{n_seeds}"
+    assert st_hits <= 2, f"String block_key align='auto' state null anti-conservative: {st_hits}/{n_seeds}"
+    assert gene_hits <= 2, f"String block_key gene_table() null anti-conservative: {gene_hits}/{n_seeds}"

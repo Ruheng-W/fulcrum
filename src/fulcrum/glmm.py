@@ -1,4 +1,4 @@
-"""Vectorized Multi-Covariate Poisson-Lognormal GLMM with Smyth EB Moderation and Exact Laplace Score."""
+"""Donor-Level Multi-Covariate QuasiPoisson-Lognormal Laplace GLMM & Smyth EB Dispersion."""
 from __future__ import annotations
 from dataclasses import dataclass
 import math
@@ -8,113 +8,235 @@ import patsy
 from scipy.special import digamma, polygamma
 
 
+def _parse_linear_contrast_expr(expr: str, col_names: list[str]) -> np.ndarray | None:
+    """Parse simple linear contrast expressions like 'group[T.C] - group[T.B]' or '0.5*a + 0.5*b - c'."""
+    s = expr.strip()
+    if not any(op in s for op in (" - ", " + ", "*")):
+        return None
+    terms: list[tuple[float, str]] = []
+    buf = []
+    sign = 1.0
+    depth = 0
+    for ch in s:
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]":
+            depth = max(depth - 1, 0)
+            buf.append(ch)
+        elif depth == 0 and ch in "+-" and len("".join(buf).strip()) > 0:
+            terms.append((sign, "".join(buf).strip()))
+            buf = []
+            sign = 1.0 if ch == "+" else -1.0
+        elif depth == 0 and ch in "+-" and len("".join(buf).strip()) == 0:
+            sign = 1.0 if ch == "+" else -1.0
+        else:
+            buf.append(ch)
+    if "".join(buf).strip():
+        terms.append((sign, "".join(buf).strip()))
+    if len(terms) < 2:
+        return None
+    vec = np.zeros(len(col_names), dtype=np.float64)
+    for sgn, tok in terms:
+        coef = sgn
+        name = tok
+        if "*" in tok:
+            parts = tok.split("*", 1)
+            try:
+                coef *= float(parts[0].strip())
+                name = parts[1].strip()
+            except ValueError:
+                return None
+        if name not in col_names:
+            return None
+        vec[col_names.index(name)] += coef
+    if float(np.linalg.norm(vec)) <= 1e-12:
+        return None
+    return vec
+
+
 def build_design_matrix(
     sample_meta: pd.DataFrame,
     design: str,
-    contrast: str | None = None,
-) -> tuple[np.ndarray, list[str], int, np.ndarray | None, bool]:
+    contrast: str | np.ndarray | list[float] | None = None,
+) -> tuple[np.ndarray, list[str], list[int], np.ndarray | None, bool, str]:
     """
-    Build sample-level design matrix via Patsy formula and identify target contrast column
-    and exact categorical/numerical status from Patsy's design_info metadata (zero unique-count cutoffs).
+    Parse Patsy formula into full-rank numeric design matrix X (D, P) and target contrast column(s).
 
-    Returns:
-      X:                     (D, P) float64 design matrix
-      col_names:             list of P column names
-      target_col:            index of target contrast column
-      batch_strata:          (D,) int32 exact nuisance strata if all nuisance terms are categorical, else None
-      target_is_categorical: bool — True iff target factor is categorical in Patsy metadata
+    Supports:
+      - 1-DoF scalar contrasts (single column name or binary factor term),
+      - Multi-DoF omnibus tests (3+ level factor term like 'severity' or spline 'bs(age, df=3)'),
+      - Arbitrary linear contrast vectors (numeric array of length P or expression like 'group[T.C] - group[T.B]').
+
+    Validates finite values, full column rank, and intercept presence (unless a zero-sum contrast is given).
     """
     meta = sample_meta.copy()
-    dm = patsy.dmatrix(design, meta, return_type="dataframe")
+    dm = patsy.dmatrix(design, data=meta, return_type="dataframe")
     if len(dm) != len(meta):
-        n_drop = len(meta) - len(dm)
+        n_dropped = len(meta) - len(dm)
         raise ValueError(
-            f"Design formula '{design}' dropped {n_drop} sample(s) due to missing/NaN covariate values. "
-            "Clean or impute missing sample-level covariates before calling fit()."
+            f"Design formula {design!r} dropped {n_dropped} sample(s) due to missing/NaN values in sample metadata. "
+            f"Impute or filter missing covariates before calling fulcrum.fit()."
         )
-    X = dm.values.astype(np.float64)
+    X = dm.to_numpy(dtype=np.float64)
     if not np.all(np.isfinite(X)):
-        raise ValueError(f"Design formula '{design}' produced non-finite (NaN or inf) covariate values.")
+        raise ValueError(f"Design matrix for {design!r} contains non-finite (NaN or infinite) values.")
     col_names = list(dm.columns)
-    P = X.shape[1]
     dinfo = dm.design_info
+    D, P = X.shape
 
-    # Map each column index to its Patsy term and whether all factors in that term are categorical
-    col_to_term_name: dict[int, str] = {}
+
+
     term_is_cat: dict[str, bool] = {}
+    col_is_cat: list[bool] = [False] * P
     for term_name, sl in dinfo.term_name_slices.items():
         term_obj = next((t for t in dinfo.terms if t.name() == term_name), None)
         if term_obj is None or len(term_obj.factors) == 0:
-            is_c = True
+            is_cat = True
         else:
-            is_c = all(
+            is_cat = all(
                 dinfo.factor_infos[f].type == "categorical"
                 for f in term_obj.factors
                 if f in dinfo.factor_infos
             )
-        term_is_cat[term_name] = is_c
+        term_is_cat[term_name] = is_cat
         for idx in range(sl.start, sl.stop):
-            col_to_term_name[idx] = term_name
+            col_is_cat[idx] = is_cat
+
+    has_intercept = "Intercept" in col_names
+
+    c_vec: np.ndarray | None = None
+    contrast_label: str = ""
+    if isinstance(contrast, (np.ndarray, list, tuple)):
+        c_arr = np.asarray(contrast, dtype=np.float64).ravel()
+        if c_arr.shape != (P,) or not np.all(np.isfinite(c_arr)) or float(np.linalg.norm(c_arr)) <= 1e-12:
+            raise ValueError(f"Numeric contrast vector must be finite, non-zero, and have length {P}, got shape {c_arr.shape}.")
+        c_vec = c_arr
+        contrast_label = "linear_contrast"
+    elif isinstance(contrast, str):
+        c_parsed = _parse_linear_contrast_expr(contrast, col_names)
+        if c_parsed is not None:
+            c_vec = c_parsed
+            contrast_label = contrast.strip()
+
+    if c_vec is not None:
+        if not has_intercept and abs(float(np.sum(c_vec))) > 1e-6:
+            raise ValueError(
+                f"No-intercept design {design!r} with non-zero-sum contrast {contrast!r} tests a group mean against zero. "
+                f"Include an intercept (e.g. '~ group') or supply a difference contrast (e.g. 'group[B] - group[A]')."
+            )
+        # Check full rank before linear-contrast reparameterization
+        s_v = np.linalg.svd(X, compute_uv=False)
+        tol_r = max(D, P) * np.finfo(np.float64).eps * (float(s_v[0]) if len(s_v) > 0 else 1.0)
+        if int(np.sum(s_v > tol_r)) < P:
+            raise ValueError(f"Design matrix for {design!r} is rank-deficient; cannot evaluate linear contrast {contrast!r}.")
+        _, _, Vt = np.linalg.svd(c_vec[None, :], full_matrices=True)
+        N_c = Vt[1:, :]
+        A = np.vstack([c_vec[None, :], N_c])
+        X = X @ np.linalg.inv(A)
+        col_names = [contrast_label] + [f"_nuis_{k}" for k in range(P - 1)]
+        target_cols = [0]
+        nz_c = np.where(np.abs(c_vec) > 1e-12)[0]
+        target_is_cat = all(col_is_cat[j] for j in nz_c)
+        batch_strata = None
+        return X, col_names, target_cols, batch_strata, target_is_cat, contrast_label
+
+    if not has_intercept:
+        raise ValueError(
+            f"Design formula {design!r} has no intercept; testing a single column without an intercept tests a group mean "
+            f"against zero. Include an intercept (e.g. '~ group') or pass an explicit difference contrast (e.g. 'group[B] - group[A]')."
+        )
 
     if contrast is None:
         non_int = [(name, sl) for name, sl in dinfo.term_name_slices.items() if name != "Intercept"]
         if len(non_int) == 0:
-            raise ValueError(
-                f"Design '{design}' contains only an intercept and no contrast term to test."
-            )
-        first_name, first_sl = non_int[0]
-        first_cols = col_names[first_sl]
+            raise ValueError(f"Design formula {design!r} contains only an intercept and no non-intercept predictors.")
+        first_term, first_sl = non_int[0]
+        first_cols = list(range(first_sl.start, first_sl.stop))
         if len(first_cols) > 1:
             raise ValueError(
-                f"First design term '{first_name}' is a multi-level factor producing {len(first_cols)} contrast columns "
-                f"({first_cols}). Specify an explicit contrast column name."
+                f"Default contrast term {first_term!r} is a multi-level factor with {len(first_cols)} design columns "
+                f"({[col_names[i] for i in first_cols]}). Specify contrast={first_term!r} for a multi-DoF omnibus test "
+                f"or an explicit column name (e.g. {col_names[first_cols[0]]!r})."
             )
-        target_col = first_sl.start
+        target_cols = first_cols
+        contrast_label = col_names[target_cols[0]]
     else:
+        assert isinstance(contrast, str)
         if contrast in col_names:
-            target_col = col_names.index(contrast)
+            target_cols = [col_names.index(contrast)]
+            contrast_label = contrast
+        elif contrast in dinfo.term_name_slices:
+            sl = dinfo.term_name_slices[contrast]
+            target_cols = list(range(sl.start, sl.stop))
+            contrast_label = contrast if len(target_cols) > 1 else col_names[target_cols[0]]
         else:
             matches = [
                 i for i, c in enumerate(col_names)
-                if c.startswith(f"{contrast}[")
-                or c.startswith(f"C({contrast})")
-                or c.startswith(f"C({contrast},")
+                if (c.startswith(f"{contrast}[") or c.startswith(f"C({contrast})[") or c.startswith(f"C({contrast},"))
+                and ":" not in c[c.index("[") :]
             ]
             if len(matches) == 0:
-                raise ValueError(f"Contrast '{contrast}' not found in design columns {col_names}")
-            if len(matches) > 1:
-                matched_names = [col_names[i] for i in matches]
-                raise ValueError(
-                    f"Contrast '{contrast}' matches multiple design columns ({matched_names}). "
-                    "Specify an explicit contrast column name (e.g. 'condition[T.case]')."
-                )
-            target_col = matches[0]
+                raise ValueError(f"Contrast {contrast!r} not found in design columns {col_names}.")
+            target_cols = matches
+            contrast_label = contrast if len(target_cols) > 1 else col_names[target_cols[0]]
 
-    target_term = col_to_term_name.get(target_col, "")
-    target_is_cat = bool(term_is_cat.get(target_term, False))
+    target_set = set(target_cols)
+    target_is_cat = all(col_is_cat[j] for j in target_cols)
 
-    # Exact nuisance stratification from Patsy metadata: permutable iff ALL nuisance terms are categorical
     nuis_terms = [
         name for name, sl in dinfo.term_name_slices.items()
-        if name != "Intercept" and not (sl.start <= target_col < sl.stop)
+        if name != "Intercept" and not any(j in target_set for j in range(sl.start, sl.stop))
     ]
-    all_nuis_cat = all(term_is_cat.get(t, False) for t in nuis_terms)
+    same_term_other_cols = [
+        j for name, sl in dinfo.term_name_slices.items()
+        if any(k in target_set for k in range(sl.start, sl.stop))
+        for j in range(sl.start, sl.stop)
+        if j not in target_set
+    ]
+    all_nuis_cat = all(term_is_cat.get(t, False) for t in nuis_terms) and (len(same_term_other_cols) == 0)
     if all_nuis_cat:
         nuis_cols = [
             j for j in range(P)
-            if j != target_col and col_names[j] != "Intercept"
+            if (j not in target_set) and (col_names[j] != "Intercept")
         ]
         if len(nuis_cols) == 0:
-            batch_strata: np.ndarray | None = np.zeros(X.shape[0], dtype=np.int32)
+            batch_strata = np.zeros(D, dtype=np.int32)
         else:
-            keys = [tuple(np.round(X[d, nuis_cols], 6)) for d in range(X.shape[0])]
+            keys = [tuple(np.round(X[d, nuis_cols], 6)) for d in range(D)]
             keys_arr = np.empty(len(keys), dtype=object); keys_arr[:] = keys
             _, batch_strata = np.unique(keys_arr, return_inverse=True)
             batch_strata = batch_strata.astype(np.int32)
     else:
         batch_strata = None
 
-    return X, col_names, target_col, batch_strata, target_is_cat
+    # Exact target-identifiability rank check (catches nested collinear designs like ~ condition + patient)
+    # while cleanly pruning redundant nuisance-only columns (e.g. collinear batch/species indicators) via pivoted QR!
+    nuis_all = [j for j in range(P) if j not in target_set]
+    X0_raw = X[:, nuis_all]
+    Xp_raw = X[:, target_cols]
+    s_x0 = np.linalg.svd(X0_raw, compute_uv=False) if X0_raw.shape[1] > 0 else np.array([])
+    tol_x0 = max(D, P) * np.finfo(np.float64).eps * (float(s_x0[0]) if len(s_x0) > 0 else 1.0)
+    r_x0 = int(np.sum(s_x0 > tol_x0))
+    s_full = np.linalg.svd(np.hstack([X0_raw, Xp_raw]), compute_uv=False)
+    tol_full = max(D, P) * np.finfo(np.float64).eps * (float(s_full[0]) if len(s_full) > 0 else 1.0)
+    r_full = int(np.sum(s_full > tol_full))
+    if r_full < r_x0 + len(target_cols):
+        raise ValueError(
+            f"Design matrix for {design!r} is rank-deficient: target contrast {contrast_label!r} is collinear with nuisance covariates "
+            f"(rank {r_full} < {r_x0 + len(target_cols)}). Remove collinear covariates or pass block_key=... for nested factors."
+        )
+    if r_x0 < X0_raw.shape[1]:
+        # Reduce collinear nuisance columns cleanly via QR with column pivoting
+        from scipy.linalg import qr as scipy_qr
+        _, _, piv = scipy_qr(X0_raw, pivoting=True)
+        keep_nuis = sorted(nuis_all[int(k)] for k in piv[:r_x0])
+        keep_all = sorted(keep_nuis + list(target_cols))
+        X = X[:, keep_all]
+        col_names = [col_names[j] for j in keep_all]
+        target_cols = [keep_all.index(j) for j in target_cols]
+
+    return X, col_names, target_cols, batch_strata, target_is_cat, contrast_label
 
 
 def smyth_eb_shrink(
@@ -301,7 +423,7 @@ def fit_null_only_batch(
     XtWX0 = np.einsum("dp,dm,dq->mpq", X0, W0, X0, optimize=True)
     tr_s = np.maximum(np.trace(XtWX0, axis1=1, axis2=2) / max(P0, 1), 1.0)
     XtWX0_inv = np.linalg.inv(XtWX0 + (1e-7 * tr_s)[:, None, None] * np.eye(P0)[None, :, :])
-    h0_final = np.clip(np.einsum("dp,mpq,dq->dm", X0, XtWX0_inv, X0, optimize=True) * W0, 0.0, 0.85)
+    h0_final = np.clip(np.einsum("dp,mpq,dq->dm", X0, XtWX0_inv, X0, optimize=True) * W0, 0.0, 0.90)
     log_res0 = np.clip(np.log((C + 0.5) / (mu0 + 0.5)), -4.0, 4.0) / np.sqrt(1.0 - h0_final)
     shrink_u = sigma2_0[None, :] / (sigma2_0[None, :] + kappa / mu0)
     u_raw = np.sqrt(np.clip(shrink_u, 0.0, 1.0)) * log_res0

@@ -1,170 +1,266 @@
-"""Streaming Local-Residualized Intrinsic Transcriptional State-Shift and Exact Simes Gene Attribution."""
+"""Streamed Sparse Sufficient-Statistic Intrinsic Transcriptional State-Shift & Gene Attribution."""
 from __future__ import annotations
 from dataclasses import dataclass
 import math
 import numpy as np
 import scipy.sparse as sp
 from scipy.stats import t as student_t
-from .calibration import count_exact_permutations, weighted_bh_qvals, _empirical_pvals_pooled
 from .quantize import QuantizedManifold, project_leaf_values_streaming
+from .glmm import smyth_eb_shrink
+from .calibration import (
+    count_exact_permutations,
+    generate_stratified_permutations,
+    weighted_bh_qvals,
+    _empirical_pvals_pooled,
+)
 
 
 @dataclass
 class IntrinsicShiftResult:
-    leaf_f_stat: np.ndarray
-    leaf_pval: np.ndarray
-    leaf_fdr: np.ndarray
-    leaf_sig: np.ndarray
-    leaf_shift_mag: np.ndarray
-    cell_score: np.ndarray
-    cell_fdr: np.ndarray
-    cell_sig: np.ndarray
-    cell_shift_mag: np.ndarray
-    gene_tstat: np.ndarray
-    gene_lfc: np.ndarray
-    gene_pval: np.ndarray
-    gene_fdr: np.ndarray
-    q_star: float
-    calibration_regime: str
+    """Result of intrinsic transcriptional state-shift testing conditioned on the manifold."""
+    leaf_f_stat: np.ndarray        # (M,) observed full-spectrum HC2-studentized leaf statistic
+    leaf_pval: np.ndarray          # (M,) pooled empirical p-value
+    leaf_fdr: np.ndarray           # (M,) BH FDR per leaf
+    leaf_sig: np.ndarray           # (M,) bool significant leaves
+    leaf_shift_mag: np.ndarray     # (M,) RMS residualized expression shift magnitude
+    cell_score: np.ndarray         # (N,) smooth -log10(p) cell score
+    cell_fdr: np.ndarray           # (N,) exact MAP-leaf BH q-value
+    cell_sig: np.ndarray           # (N,) bool significant cells
+    cell_shift_mag: np.ndarray     # (N,) smooth expression shift magnitude
+    gene_tstat: np.ndarray         # (G,) peak signed moderated LOO+HC3 t-statistic across active leaves
+    gene_lfc: np.ndarray           # (G,) contrast expression shift at peak leaf
+    gene_pval: np.ndarray          # (G,) Simes combined p-value across active leaves
+    gene_fdr: np.ndarray           # (G,) BH FDR across genes
+    q_star: float                  # significance threshold alpha
+    calibration_regime: str        # exact_stratified_permutation or donor_coupled_orthogonal_rotation
 
 
-def _local_gcv_ridge_residualize(Z_m: np.ndarray, Y_m: np.ndarray) -> np.ndarray:
+def _stream_leaf_sufficient_stats(
+    X_expr,
+    idx_m: np.ndarray,
+    Z_m: np.ndarray,
+    d_local: np.ndarray,
+    n_pres: int,
+    n_sub: np.ndarray,
+    chunk_size: int = 8192,
+) -> tuple[np.ndarray, float]:
     """
-    Remove within-leaf linear embedding trend via exact SVD Generalized Cross-Validation (GCV) ridge.
-    Works continuously for ANY sample size n >= 2 (whether n > K or n <= K) with zero size cutoffs.
+    Exact streamed sparse sufficient-statistic GCV-ridge residualization & donor means.
+    NEVER materializes a dense (n_m, G) array — peak memory is O((K + n_pres) * G) even at N=10M x 30k!
+    Supports scipy.sparse CSR/CSC, dense np.ndarray, and backed ('r') AnnData/h5py datasets.
+    Returns:
+      R_bar:     (n_pres, G) exact donor-level residualized expression means
+      ss_within: float exact total within-donor residual sum-of-squares across all cells & genes
     """
-    n, K = Z_m.shape
-    Y_mean = np.mean(Y_m, axis=0, keepdims=True)
-    Yc = Y_m - Y_mean
-    if n < 2:
-        return Yc
+    n_m, K = Z_m.shape
+    G = int(X_expr.shape[1])
     Zc = Z_m - np.mean(Z_m, axis=0, keepdims=True)
     U, s, _ = np.linalg.svd(Zc, full_matrices=False)
     s2 = s * s
-    if len(s2) == 0 or s2[0] <= 1e-12:
-        return Yc
-    UtY = U.T @ Yc  # (r, G)
-    tot_ss = float(np.sum(Yc * Yc))
-    proj_ss = np.sum(UtY * UtY, axis=1)  # (r,)
-    rem_ss = max(tot_ss - float(np.sum(proj_ss)), 0.0)
+    r_k = len(s2)
 
-    # Continuous GCV minimization over canonical log-grid relative to s2[0] (plus infinity = mean centering)
+    # Sort indices for sequential I/O on backed AnnData / CSR while keeping alignment with U & d_local
+    order = np.argsort(idx_m, kind="mergesort")
+    idx_sorted = idx_m[order]
+    U_sorted = U[order]
+    d_sorted = d_local[order]
+
+    y_sum = np.zeros(G, dtype=np.float64)
+    sum_y2 = 0.0
+    UtY_raw = np.zeros((r_k, G), dtype=np.float64)
+    S_don_Y = np.zeros((n_pres, G), dtype=np.float64)
+
+    for c0 in range(0, n_m, chunk_size):
+        c1 = min(c0 + chunk_size, n_m)
+        sl_idx = idx_sorted[c0:c1]
+        Uc = U_sorted[c0:c1]       # (nc, r_k)
+        dc = d_sorted[c0:c1]       # (nc,)
+        nc = c1 - c0
+        blk = X_expr[sl_idx]
+        if sp.issparse(blk):
+            if not sp.isspmatrix_csr(blk):
+                blk = blk.tocsr()
+            if blk.dtype != np.float64:
+                blk = blk.astype(np.float64)
+            if blk.nnz > 0 and not np.all(np.isfinite(blk.data)):
+                raise ValueError("X_expr contains NaN or infinite values.")
+            y_sum += np.asarray(blk.sum(axis=0, dtype=np.float64), dtype=np.float64).ravel()
+            sum_y2 += float(np.dot(blk.data, blk.data))
+            if r_k > 0:
+                UtY_raw += np.asarray(Uc.T @ blk, dtype=np.float64)
+            S_ch = sp.csr_matrix(
+                (np.ones(nc, dtype=np.float64), (dc, np.arange(nc, dtype=np.int32))),
+                shape=(n_pres, nc),
+            )
+            S_don_Y += np.asarray((S_ch @ blk).toarray() if sp.issparse(S_ch @ blk) else (S_ch @ blk), dtype=np.float64)
+        else:
+            arr = np.asarray(blk, dtype=np.float64)
+            if not np.all(np.isfinite(arr)):
+                raise ValueError("X_expr contains NaN or infinite values.")
+            y_sum += np.sum(arr, axis=0)
+            sum_y2 += float(np.sum(arr * arr))
+            if r_k > 0:
+                UtY_raw += Uc.T @ arr
+            np.add.at(S_don_Y, dc, arr)
+
+    ybar = y_sum / float(n_m)
+    ss_y_tot = max(sum_y2 - float(n_m) * float(np.dot(ybar, ybar)), 0.0)
+
+    if r_k == 0 or s2[0] <= 1e-12:
+        R_bar = (S_don_Y - n_sub[:, None] * ybar[None, :]) / np.maximum(n_sub[:, None], 1.0)
+        ss_between = float(np.sum(n_sub[:, None] * (R_bar * R_bar)))
+        return R_bar, max(ss_y_tot - ss_between, 0.0)
+
+    # Exact U^T Y_c = U^T Y - (U^T 1) ybar^T
+    u_col_sum = np.sum(U, axis=0)
+    UtYc = UtY_raw - np.outer(u_col_sum, ybar)  # (r_k, G)
+    proj_ss = np.sum(UtYc * UtYc, axis=1)       # (r_k,)
+
+    # Exact GCV-ridge selection using ONLY (r_k,) proj_ss and scalar ss_y_tot (bit-identical to dense!)
     lams = np.concatenate([np.geomspace(1e-3 * s2[0], 1e4 * s2[0], 36), [np.inf]])
-    best_gcv = np.inf
     best_lam = np.inf
+    best_gcv = np.inf
     for lam in lams:
         if np.isinf(lam):
-            rss = tot_ss
+            filt = np.zeros_like(s2)
             eff_df = 1.0
         else:
-            shrink = lam / (s2 + lam)
-            rss = rem_ss + float(np.sum((shrink * shrink) * proj_ss))
-            eff_df = 1.0 + float(np.sum(s2 / (s2 + lam)))
-        denom = max(1.0 - eff_df / float(n), 1e-6)
+            filt = s2 / (s2 + lam)
+            eff_df = 1.0 + float(np.sum(filt))
+        rss = max(ss_y_tot - float(np.sum((2.0 * filt - filt * filt) * proj_ss)), 0.0)
+        denom = max(1.0 - eff_df / float(n_m), 1e-6)
         gcv = rss / (denom * denom)
         if gcv < best_gcv:
             best_gcv = gcv
-            best_lam = lam
+            best_lam = float(lam)
 
     if np.isinf(best_lam):
-        return Yc
-    filt = s2 / (s2 + best_lam)
-    return Yc - U @ (filt[:, None] * UtY)
+        R_bar = (S_don_Y - n_sub[:, None] * ybar[None, :]) / np.maximum(n_sub[:, None], 1.0)
+        ss_R_tot = ss_y_tot
+    else:
+        filt = s2 / (s2 + best_lam)
+        # S_don @ U (n_pres, r_k) — tiny matrix!
+        S_don_U = np.zeros((n_pres, r_k), dtype=np.float64)
+        np.add.at(S_don_U, d_local, U)
+        R_sum = S_don_Y - n_sub[:, None] * ybar[None, :] - (S_don_U * filt[None, :]) @ UtYc
+        R_bar = R_sum / np.maximum(n_sub[:, None], 1.0)
+        # Exact Pythagorean residual SS: ||Y_c - U diag(filt) U^T Y_c||_F^2
+        ss_R_tot = max(ss_y_tot - float(np.sum((2.0 * filt - filt * filt) * proj_ss)), 0.0)
+
+    ss_between = float(np.sum(n_sub[:, None] * (R_bar * R_bar)))
+    ss_within = max(ss_R_tot - ss_between, 0.0)
+    return R_bar, ss_within
 
 
 def test_intrinsic_state_shift(
-    X_expr: np.ndarray | sp.spmatrix,
     Z: np.ndarray,
+    X_expr,
     qm: QuantizedManifold,
     X_design: np.ndarray,
-    target_col: int,
+    target_cols: int | list[int],
     batch_strata: np.ndarray | None,
     target_is_categorical: bool,
     alpha: float = 0.05,
     n_draws: int = 250,
     seed: int = 0,
     device: str = "auto",
+    sample_blocks: np.ndarray | None = None,
 ) -> IntrinsicShiftResult:
     """
-    Single-pass streaming local-residualized intrinsic transcriptional state-shift test:
-      - Strictly leaf-isolated (zero sibling-leaf borrowing).
-      - Exact algebraic estimability requirement only (leaf residual df >= 1 and ||xp_orth|| > 1e-8).
-      - Exact O(D^2 M) donor residual-expression Gram matrices over all G genes (zero gene-PC truncation).
-      - Unified global null calibration (exact within-stratum permutations or Langsrud (2005) donor-coupled orthogonal-subspace rotation)
-        with exact pooled empirical p-values + standard weighted BH q-values.
+    Streamed Sparse Sufficient-Statistic Intrinsic State-Shift & Gene Attribution:
+      - Plain unweighted Benjamini-Hochberg q-values across leaves.
+      - Zero (n_m, G) dense materialization, zero stored (M, D, D) leaf Grams, backed AnnData safe!
+      - Full sample_blocks exchangeability (block permutations, block-shared Langsrud rotation, cluster HC2).
+      - Direct Smyth EB variance moderation (df >= 2) of LOO+HC3 per-gene variances.
+      - Full multi-DoF omnibus state-shift test when len(target_cols) >= 2.
     """
-    N, G = X_expr.shape
-    D = len(qm.donor_names)
+    N, G = int(X_expr.shape[0]), int(X_expr.shape[1])
     M = len(qm.leaf_masses)
-    is_sparse = sp.issparse(X_expr)
-    if is_sparse and not sp.isspmatrix_csr(X_expr):
-        X_expr = X_expr.tocsr()
-
-    nuis_cols = [j for j in range(X_design.shape[1]) if j != target_col]
+    D = len(qm.donor_names)
+    tcols = [target_cols] if isinstance(target_cols, (int, np.integer)) else list(target_cols)
+    q = len(tcols)
+    tset = set(tcols)
+    nuis_cols = [j for j in range(X_design.shape[1]) if j not in tset]
     X0 = X_design[:, nuis_cols]
-    xp = X_design[:, target_col]
-    P_dim = X_design.shape[1]
+    Xp_obs = X_design[:, tcols]  # (D, q)
 
-    order = np.argsort(qm.cell_leaf_hard, kind="mergesort")
-    l_sorted = qm.cell_leaf_hard[order]
-    leaf_starts = np.searchsorted(l_sorted, np.arange(M), side="left")
-    leaf_ends = np.searchsorted(l_sorted, np.arange(M), side="right")
+    has_blocks = sample_blocks is not None
+    if has_blocks:
+        _, blk_inv_all = np.unique(np.asarray(sample_blocks), return_inverse=True)
+        n_blks_all = int(blk_inv_all.max()) + 1
+    else:
+        blk_inv_all = np.arange(D, dtype=np.int64)
+        n_blks_all = D
 
-    leaf_gram: list[np.ndarray | None] = [None] * M
-    leaf_pres: list[np.ndarray | None] = [None] * M
-    leaf_w_sub: list[np.ndarray | None] = [None] * M
-    leaf_Q0: list[np.ndarray | None] = [None] * M
+    # Pre-generate unified global null draws ONCE before leaf loop -> ZERO stored (M, D, D) Grams!
+    rng = np.random.default_rng(seed + 17)
+    x_target_for_perm = Xp_obs[:, 0] if q == 1 else Xp_obs
+    b_exact = count_exact_permutations(x_target_for_perm, batch_strata, target_is_categorical, sample_blocks=sample_blocks)
+    use_perm = b_exact >= 32
+    B = int(n_draws)
+
+    if use_perm:
+        regime = "exact_stratified_permutation"
+        B_target = min(B, max(b_exact - 2, 1))
+        perm_draws = generate_stratified_permutations(
+            x_target_for_perm, batch_strata, B_target, rng, sample_blocks=sample_blocks
+        )
+        B_eff = int(perm_draws.shape[0])
+        if q == 1:
+            perm_Xp = perm_draws[:, :, None]  # (B_eff, D, 1)
+        else:
+            perm_Xp = perm_draws  # (B_eff, D, q)
+        rot_mat = None
+    else:
+        regime = "donor_coupled_orthogonal_rotation"
+        B_eff = B
+        # Langsrud (2005) block-coupled Gaussian rotation directions: (B_eff, n_blks_all, q) -> broadcast to D!
+        rot_units = rng.standard_normal((B_eff, n_blks_all, q))
+        rot_mat = rot_units[:, blk_inv_all, :]  # (B_eff, D, q)
+        perm_Xp = None
+
     leaf_obs_F = np.zeros(M, dtype=np.float64)
-    leaf_df_res = np.zeros(M, dtype=np.float64)
     leaf_shift_mag = np.zeros(M, dtype=np.float64)
+    null_F = np.zeros((B_eff, M), dtype=np.float64)
+    active_leaves: list[int] = []
 
+    gene_leaf_pvals: list[np.ndarray] = []
+    gene_best_p = np.ones(G, dtype=np.float64)
     gene_best_t = np.zeros(G, dtype=np.float64)
     gene_best_lfc = np.zeros(G, dtype=np.float64)
-    gene_best_p = np.ones(G, dtype=np.float64)
     gene_best_abs = np.zeros(G, dtype=np.float64)
-    gene_leaf_pvals: list[np.ndarray] = []
+
+    # Pre-group cell indices by leaf in O(N) once (avoids M scans of length N!)
+    leaf_order = np.argsort(qm.cell_leaf_hard, kind="mergesort")
+    leaf_sorted = qm.cell_leaf_hard[leaf_order]
+    leaf_starts = np.searchsorted(leaf_sorted, np.arange(M), side="left")
+    leaf_ends = np.searchsorted(leaf_sorted, np.arange(M), side="right")
 
     for m in range(M):
-        s_i, e_i = int(leaf_starts[m]), int(leaf_ends[m])
-        idx_m = order[s_i:e_i]
-        if len(idx_m) < 2:
+        ls, le = int(leaf_starts[m]), int(leaf_ends[m])
+        if le - ls < 2:
             continue
+        idx_m = leaf_order[ls:le]
         d_m = qm.donor_codes[idx_m]
-        d_counts = np.bincount(d_m, minlength=D).astype(np.float64)
-        present = d_counts >= 1.0
-        n_pres = int(np.sum(present))
-        if n_pres < 3:
+        pres_donors, d_local, n_sub_int = np.unique(d_m, return_inverse=True, return_counts=True)
+        n_pres = len(pres_donors)
+        if n_pres < q + 2:
             continue
+        n_sub = n_sub_int.astype(np.float64)
 
-        pres_donors = np.where(present)[0]
-        n_sub = d_counts[pres_donors]
-
-        # Check algebraic estimability on unweighted X0[pres_donors] first
         U0_raw, s0_raw, _ = np.linalg.svd(X0[pres_donors], full_matrices=False)
         r0_raw = int(np.sum(s0_raw > (1e-10 * float(s0_raw[0]) if len(s0_raw) > 0 else 0.0)))
-        if n_pres - r0_raw - 1 < 1:
+        if n_pres - r0_raw - q < 1:
             continue
 
-        Z_m = np.asarray(Z[idx_m], dtype=np.float64)
-        Y_m = X_expr[idx_m].toarray().astype(np.float64) if is_sparse else np.asarray(X_expr[idx_m], dtype=np.float64)
-        R_m = _local_gcv_ridge_residualize(Z_m, Y_m)
+        # Exact streamed sparse sufficient statistics (ZERO dense n_m x G allocation!)
+        Z_m = Z[idx_m].astype(np.float64, copy=False)
+        R_bar, ss_within = _stream_leaf_sufficient_stats(X_expr, idx_m, Z_m, d_local, n_pres, n_sub)
 
-        R_bar = np.zeros((n_pres, G), dtype=np.float64)
-        d_map = np.full(D, -1, dtype=np.int32)
-        d_map[pres_donors] = np.arange(n_pres, dtype=np.int32)
-        dl = d_map[d_m]
-        np.add.at(R_bar, dl, R_m)
-        R_bar /= np.maximum(n_sub[:, None], 1.0)
-
-        # Exact contrast-blind Gauss-Markov WLS precision weights w_d = 1 / (bio_ratio + 1 / n_d):
-        # Under pure within-donor cell sampling (bio_ratio=0), w_d = n_d gives exact homoscedasticity
-        # Var(sqrt(n_d) * R_bar_d) = sigma_cell^2 even under 300x abundance imbalance!
-        n_cells_m = len(idx_m)
+        # Contrast-blind Gauss-Markov WLS precision weights w_d = 1 / (bio_ratio + 1 / n_d)
+        n_cells_m = le - ls
         if n_cells_m > n_pres:
-            w_dev = R_m - R_bar[dl]
-            sum_s2_w = float(np.sum(w_dev * w_dev)) / float(n_cells_m - n_pres)
-            # Estimate contrast-blind between-donor variance strictly from nuisance-residualized means
-            # weighted by sqrt(n_sub) so 1-cell outliers never inflate bio_ratio!
+            sum_s2_w = ss_within / float(n_cells_m - n_pres)
             sw0 = np.sqrt(n_sub)
             X0_0 = X0[pres_donors] * sw0[:, None]
             U0_0, s0_0, _ = np.linalg.svd(X0_0, full_matrices=False)
@@ -172,10 +268,8 @@ def test_intrinsic_state_shift(
             Q0_0 = U0_0[:, :r0_0]
             R_w0 = R_bar * sw0[:, None]
             R_n0 = R_w0 - Q0_0 @ (Q0_0.T @ R_w0)
-            # Under pure within-donor sampling, E[||R_n0||_F^2] = (n_pres - r0_0) * sum_s2_w
             ss_n0 = float(np.sum(R_n0 * R_n0))
             df_n0 = max(float(n_pres - r0_0), 1.0)
-            # Excess biological variance per unit n_sub: sum_d n_d * sigma_bio^2 ~ (ss_n0 - df_n0 * sum_s2_w)
             tr_n_proj = max(float(np.sum(n_sub)) - float(np.sum((sw0[:, None] * Q0_0) ** 2)), 1.0)
             bio_ratio = max((ss_n0 - df_n0 * sum_s2_w) / max(tr_n_proj * max(sum_s2_w, 1e-12), 1e-12), 0.0)
         else:
@@ -188,186 +282,178 @@ def test_intrinsic_state_shift(
         U0, s0_sv, _ = np.linalg.svd(X0_sub, full_matrices=False)
         tol_sv = 1e-10 * (float(s0_sv[0]) if len(s0_sv) > 0 else 0.0)
         r0 = int(np.sum(s0_sv > tol_sv))
-        df_m = float(n_pres - r0 - 1)
+        df_m = float(n_pres - r0 - q)
         if df_m < 1.0:
             continue
 
         Q0 = U0[:, :r0]
-        xp_sub = xp[pres_donors] * sw
-        xp_orth = xp_sub - Q0 @ (Q0.T @ xp_sub)
-        nrm_x = float(np.linalg.norm(xp_orth))
-        if nrm_x < 1e-8:
+        Xp_sub = Xp_obs[pres_donors] * sw[:, None]  # (n_pres, q)
+        Xp_orth = Xp_sub - Q0 @ (Q0.T @ Xp_sub)
+        Ux, sx, _ = np.linalg.svd(Xp_orth, full_matrices=False)
+        if len(sx) < q or float(sx[-1]) < 1e-8:
             continue
+        U_xp = Ux[:, :q]  # (n_pres, q) orthonormal contrast basis in span(Q0)^perp!
 
         R_w = R_bar * sw[:, None]
         R_tilde = R_w - Q0 @ (Q0.T @ R_w)
-        G_sub = R_tilde @ R_tilde.T  # (n_pres, n_pres) exact full-spectrum donor Gram!
+        G_sub = R_tilde @ R_tilde.T  # (n_pres, n_pres) — computed locally and discarded right after null draws!
 
-        u_xp = xp_orth / nrm_x
-        Gu = G_sub @ u_xp
-        ss_cond = max(float(u_xp @ Gu), 0.0)
-        ss_tot = max(float(np.trace(G_sub)), 1e-12)
-        ss_err = max(ss_tot - ss_cond, 1e-12)
-        # Exact Chung-Romano (2013) / Welch-Satterthwaite HC2-studentized statistic:
-        # Robust to unbalanced unequal-variance (Behrens-Fisher) donor variance across conditions!
+        # Helper to compute exact (cluster-robust when has_blocks) Chung-Romano HC2 leaf F-stat for a basis U (n_pres, q)
         diag_G = np.diag(G_sub)
         h0_d = np.sum(Q0 * Q0, axis=1)
-        h_full_d = h0_d + u_xp * u_xp
-        e2_d = np.maximum(diag_G - 2.0 * u_xp * Gu + (u_xp * u_xp) * ss_cond, 0.0)
-        if float(np.max(h_full_d)) < 1.0 - 1e-4:
-            a_d = (u_xp * u_xp) * e2_d / (1.0 - h_full_d)
-            v_eff = max(float(np.sum(a_d)), 1e-12 * ss_tot)
-        else:
-            v_eff = max(ss_err / df_m, 1e-12 * ss_tot)
-        df_ws = df_m
-        F_m = ss_cond / v_eff
+        ss_tot = max(float(np.trace(G_sub)), 1e-12)
 
-        leaf_gram[m] = G_sub
-        leaf_pres[m] = pres_donors
-        leaf_w_sub[m] = sw
-        leaf_Q0[m] = Q0
+        if has_blocks:
+            _, b_loc = np.unique(blk_inv_all[pres_donors], return_inverse=True)
+            n_bl = int(b_loc.max()) + 1
+            G_loc = np.zeros((n_bl, n_pres), dtype=np.float64)
+            G_loc[b_loc, np.arange(n_pres)] = 1.0
+        else:
+            G_loc = None
+
+        def _hc2_stat_from_U(U_mat: np.ndarray) -> tuple[float, float]:
+            # U_mat: (n_pres, q) orthonormal
+            GU = G_sub @ U_mat  # (n_pres, q)
+            ss_c = max(float(np.sum(U_mat * GU)), 0.0)
+            h_p = np.sum(U_mat * U_mat, axis=1)
+            h_f = h0_d + h_p
+            if G_loc is not None:
+                # Cluster-summed HC2: E_tilde = R_tilde - U (U^T R_tilde) -> Gram of residual E = G - U GU^T - GU U^T + U (U^T G U) U^T
+                # Cluster-level trace variance = sum_g (1/(1-h_g)) * ||sum_{d in g} U_d E_d^T||_F^2
+                # Compute exact residual Gram E_sub (n_pres, n_pres)
+                UG = U_mat.T @ G_sub
+                UtGU = UG @ U_mat
+                E_sub = G_sub - U_mat @ UG - GU @ U_mat.T + (U_mat @ UtGU) @ U_mat.T
+                h_g = np.clip(G_loc @ h_f, 0.0, 0.90)
+                if float(np.max(h_g)) < 1.0 - 1e-4:
+                    v_sum = 0.0
+                    for j_q in range(q):
+                        W_g = G_loc * U_mat[:, j_q][None, :]  # (n_bl, n_pres)
+                        diag_w = np.sum((W_g @ E_sub) * W_g, axis=1)
+                        v_sum += float(np.sum(np.maximum(diag_w, 0.0) / (1.0 - h_g)))
+                    v_eff = max(v_sum, 1e-12 * ss_tot)
+                else:
+                    v_eff = max((ss_tot - ss_c) * float(q) / df_m, 1e-12 * ss_tot)
+            else:
+                if float(np.max(h_f)) < 1.0 - 1e-4:
+                    # Exact e_d^2 = ||R_tilde_d - U_d (U^T R_tilde)||^2
+                    UtGU = U_mat.T @ GU  # (q, q)
+                    e2_d = np.maximum(
+                        diag_G - 2.0 * np.sum(U_mat * GU, axis=1) + np.sum((U_mat @ UtGU) * U_mat, axis=1),
+                        0.0,
+                    )
+                    v_eff = max(float(np.sum(h_p * e2_d / (1.0 - h_f))), 1e-12 * ss_tot)
+                else:
+                    v_eff = max((ss_tot - ss_c) * float(q) / df_m, 1e-12 * ss_tot)
+            return ss_c / v_eff, ss_c
+
+        F_m, ss_cond = _hc2_stat_from_U(U_xp)
         leaf_obs_F[m] = F_m
-        leaf_df_res[m] = df_ws
         leaf_shift_mag[m] = math.sqrt(ss_cond / max(float(G), 1.0))
+        active_leaves.append(m)
 
-        # Per-gene donor-level LOO + HC3 Student-t statistics inside leaf m
-        proj_g = u_xp @ R_tilde
-        beta_g = proj_g / nrm_x
-        ss_tot_g = np.sum(R_tilde * R_tilde, axis=0)
-        s2_g = np.maximum(ss_tot_g - proj_g * proj_g, 0.0) / df_m
-        active_g = ss_tot_g > 1e-12
-        if int(np.sum(active_g)) >= 1:
-            # Exact scale-invariant MacKinnon-White HC3 (jackknife) + OLS Student-t per gene:
-            # Prevents high-leverage 1-cell donor outliers (h_d -> 1) and zero-inflated few-donor spikes
-            # from collapsing residual SE while staying 100% scale-invariant across gene expression levels!
-            # Exact full-model hat diagonal h_d = ||Q0_d||^2 + u_xp_d^2:
-            # Per-gene inference requires every donor leverage h_d < 1 (at least 2 donors per arm,
-            # so leave-one-donor-out residuals exist and 1-cell arms cannot collapse residual SE to 0!).
-            h_full = np.sum(Q0 * Q0, axis=1) + u_xp * u_xp
-            if float(np.max(h_full)) < 1.0 - 1e-6:
-                inv_1mh = 1.0 / (1.0 - h_full)
-                e_mat = R_tilde - np.outer(u_xp, proj_g)  # (n_pres, G)
-                # Exact Sherman-Morrison leave-one-donor-out contrast projection delta_d = u_d * e_d / (1 - h_d):
-                # Guarantees no single outlier donor can drive a gene call (1-donor spikes have proj_loo = 0!)
-                delta_mat = (u_xp * inv_1mh)[:, None] * e_mat
-                loo_projs = proj_g[None, :] - delta_mat
-                sgn = np.sign(proj_g)
-                min_same_sign = np.min(sgn[None, :] * loo_projs, axis=0)
-                proj_rob = sgn * np.maximum(min_same_sign, 0.0)
-                # MacKinnon-White HC3 (jackknife) + OLS variance paired with LOO contrast projection proj_rob
-                s2_hc3 = np.sum(delta_mat * delta_mat, axis=0)
-                s2_eff = np.maximum(s2_g, s2_hc3)
-                valid_var = s2_eff[active_g] > 1e-12 * np.maximum(ss_tot_g[active_g], 1e-12)
-                t_g = np.zeros(G, dtype=np.float64)
-                p_g_leaf = np.full(G, np.nan, dtype=np.float64)
-                act_idx = np.where(active_g)[0][valid_var]
-                if len(act_idx) > 0:
-                    t_g[act_idx] = proj_rob[act_idx] / np.sqrt(s2_eff[act_idx])
-                    p_g_leaf[act_idx] = np.clip(2.0 * student_t.sf(np.abs(t_g[act_idx]), df=df_m), 1e-300, 1.0)
-                gene_leaf_pvals.append(p_g_leaf)
-                abs_t = np.abs(t_g)
-                p_cmp = np.where(np.isnan(p_g_leaf), 1.0, p_g_leaf)
-                upd = (p_cmp < gene_best_p) | ((p_cmp == gene_best_p) & (abs_t > gene_best_abs))
-                gene_best_p[upd] = p_g_leaf[upd]
-                gene_best_abs[upd] = abs_t[upd]
-                gene_best_t[upd] = t_g[upd]
-                gene_best_lfc[upd] = beta_g[upd]
-
-    # Unified global null calibration (same regime rule as DA; uniform across all active leaves!)
-    rng = np.random.default_rng(seed + 17)
-    b_exact = count_exact_permutations(xp, batch_strata, target_is_categorical)
-    # Identical alpha-independent combinatorial threshold as DA (preserves exact paired permutations!)
-    use_perm = b_exact >= 32
-    B = int(n_draws)
-
-    if use_perm:
-        regime = "exact_stratified_permutation"
-        uniq_strata = np.unique(batch_strata)
-        strata_idx = [np.where(batch_strata == s)[0] for s in uniq_strata]
-        xp_c = xp - np.mean(xp)
-        seen_c = {tuple(np.round(xp_c, 6)), tuple(np.round(-xp_c, 6))}
-        B_target = min(B, max(b_exact - 2, 1))
-        plist = []
-        for _ in range(max(B_target * 25, 2000)):
-            xb = xp.copy()
-            for idx_s in strata_idx:
-                xb[idx_s] = rng.permutation(xb[idx_s])
-            xb_c = xb - np.mean(xb)
-            key = tuple(np.round(xb_c, 6))
-            if key not in seen_c:
-                seen_c.add(key)
-                seen_c.add(tuple(np.round(-xb_c, 6)))
-                plist.append(xb)
-                if len(plist) >= B_target:
-                    break
-        if len(plist) == 0:
-            plist.append(xp.copy())
-        perm_mat = np.vstack(plist)
-        B = len(plist)
-    else:
-        # Langsrud (2005) donor-coupled orthogonal-subspace rotation test (under homoscedastic donor variance):
-        # Projects standard normal donor draws onto each leaf's nuisance-orthogonal complement (I - Q0 Q0^T),
-        # yielding Haar-uniform unit contrast vectors u_b in the residual subspace (avoids discrete sign-flip
-        # ties and denominator collapse on paired, blocked, and continuous small-D designs).
-        regime = "donor_coupled_orthogonal_rotation"
-        rot_mat = rng.standard_normal((B, D))
-
-    null_F = np.zeros((B, M), dtype=np.float64)
-    null_df = np.ones((B, M), dtype=np.float64)
-    active_leaves = [m for m in range(M) if leaf_gram[m] is not None]
-    for m in active_leaves:
-        G_sub = leaf_gram[m]
-        pres = leaf_pres[m]
-        sw = leaf_w_sub[m]
-        Q0 = leaf_Q0[m]
-        df_nom = max(float(len(pres) - Q0.shape[1] - 1), 1.0)
-        ss_tot = max(float(np.trace(G_sub)), 1e-12)
-        diag_G = np.diag(G_sub)
-        h0_d = np.sum(Q0 * Q0, axis=1)
-
-        if use_perm:
-            Xp_b = perm_mat[:, pres] * sw[None, :]
-            Xp_o = Xp_b - (Xp_b @ Q0) @ Q0.T
-            nrms = np.linalg.norm(Xp_o, axis=1)
-            valid_b = nrms > 1e-8
-            U_b = Xp_o[valid_b] / nrms[valid_b, None] if np.any(valid_b) else None
-        else:
-            Z_b = rot_mat[:, pres]
+        # Evaluate all B_eff null draws INSIDE the leaf loop (zero stored M x D x D Grams!)
+        if q == 1 and not has_blocks:
+            # Fast vectorized path for standard 1-DoF unblocked leaves!
+            if use_perm:
+                Z_b = perm_Xp[:, pres_donors, 0] * sw[None, :]
+            else:
+                Z_b = rot_mat[:, pres_donors, 0]
             Z_o = Z_b - (Z_b @ Q0) @ Q0.T
-            nrms = np.linalg.norm(Z_o, axis=1)
-            valid_b = nrms > 1e-12
-            U_b = Z_o[valid_b] / nrms[valid_b, None] if np.any(valid_b) else None
+            nrm = np.linalg.norm(Z_o, axis=1)
+            valid_b = nrm > 1e-8
+            if np.any(valid_b):
+                U_b = Z_o[valid_b] / nrm[valid_b, None]
+                GU_b = U_b @ G_sub
+                ss_c_b = np.maximum(np.sum(U_b * GU_b, axis=1), 0.0)
+                u2 = U_b * U_b
+                h_f_b = h0_d[None, :] + u2
+                good_h = np.max(h_f_b, axis=1) < (1.0 - 1e-4)
+                e2_b = np.maximum(diag_G[None, :] - 2.0 * U_b * GU_b + u2 * ss_c_b[:, None], 0.0)
+                v_hc2_b = np.sum(u2 * e2_b / np.maximum(1.0 - h_f_b, 1e-4), axis=1)
+                v_pool_b = np.maximum(ss_tot - ss_c_b, 1e-12 * ss_tot) / df_m
+                v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
+                null_F[valid_b, m] = ss_c_b / v_eff_b
+        else:
+            # General multi-DoF (q >= 2) or block-clustered exact HC2 null draws
+            for bi in range(B_eff):
+                Z_b = (perm_Xp[bi, pres_donors, :] * sw[:, None]) if use_perm else rot_mat[bi, pres_donors, :]
+                Z_o = Z_b - Q0 @ (Q0.T @ Z_b)
+                Ub_i, sb_i, _ = np.linalg.svd(Z_o, full_matrices=False)
+                if len(sb_i) >= q and float(sb_i[-1]) > 1e-8:
+                    null_F[bi, m], _ = _hc2_stat_from_U(Ub_i[:, :q])
 
-        if U_b is not None and len(U_b) > 0:
-            GU = U_b @ G_sub  # (B_v, n_pres)
-            ss_c = np.maximum(np.sum(U_b * GU, axis=1), 0.0)
-            u2 = U_b * U_b
-            h_f = h0_d[None, :] + u2
-            max_h = np.max(h_f, axis=1)
-            good_h = max_h < 1.0 - 1e-4
-            e2_b = np.maximum(diag_G[None, :] - 2.0 * U_b * GU + u2 * ss_c[:, None], 0.0)
-            a_b = u2 * e2_b / np.maximum(1.0 - h_f, 1e-4)
-            v_hc2_b = np.sum(a_b, axis=1)
-            v_pool_b = np.maximum(ss_tot - ss_c, 1e-12 * ss_tot) / df_nom
-            v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
-            null_F[valid_b, m] = ss_c / v_eff_b
-            null_df[valid_b, m] = df_nom
+        # Per-gene attribution (1-DoF signed LOO+HC3 with cluster-robust block SE when block_key is set + Smyth EB moderation)
+        if q == 1:
+            u_xp = U_xp[:, 0]
+            if float(np.dot(u_xp, Xp_orth[:, 0])) < 0.0:
+                u_xp = -u_xp
+            nrm_x = float(np.linalg.norm(Xp_orth[:, 0]))
+            proj_g = u_xp @ R_tilde
+            beta_g = proj_g / max(nrm_x, 1e-12)
+            ss_tot_g = np.sum(R_tilde * R_tilde, axis=0)
+            active_g = ss_tot_g > 1e-12
+            if np.any(active_g):
+                ss_err_g = np.maximum(ss_tot_g - proj_g * proj_g, 0.0)
+                s2_g = ss_err_g / df_m
+                h_full = h0_d + u_xp * u_xp
+                e_mat = R_tilde - np.outer(u_xp, proj_g)
+                if G_loc is not None:
+                    # Cluster-summed (block-level) HC3 + leave-one-block-out contrast & block df
+                    h_g = G_loc @ h_full
+                    estimable = (G_loc.shape[0] >= 3) and (float(np.max(h_g)) < 1.0 - 1e-6)
+                    if estimable:
+                        df_gene = max(float(G_loc.shape[0] - 2), 1.0)
+                        inv_1mh_g = 1.0 / (1.0 - h_g)
+                        delta_mat = (inv_1mh_g[:, None]) * (G_loc @ (u_xp[:, None] * e_mat))
+                        s2_hc3 = np.sum(delta_mat * delta_mat, axis=0)
+                        s2_eff = np.maximum(s2_g, s2_hc3)
+                else:
+                    estimable = float(np.max(h_full)) < 1.0 - 1e-6
+                    if estimable:
+                        df_gene = df_m
+                        inv_1mh = 1.0 / (1.0 - h_full)
+                        delta_mat = (u_xp * inv_1mh)[:, None] * e_mat
+                        s2_hc3 = np.sum(delta_mat * delta_mat, axis=0)
+                        s2_eff = np.maximum(s2_g, s2_hc3)
+                if estimable:
+                    loo_projs = proj_g[None, :] - delta_mat
+                    sgn = np.sign(proj_g)
+                    min_same_sign = np.min(sgn[None, :] * loo_projs, axis=0)
+                    proj_rob = sgn * np.maximum(min_same_sign, 0.0)
+                    valid_var = s2_eff[active_g] > 1e-12 * np.maximum(ss_tot_g[active_g], 1e-12)
+                    t_g = np.zeros(G, dtype=np.float64)
+                    p_g_leaf = np.ones(G, dtype=np.float64)
+                    act_idx = np.where(active_g)[0][valid_var]
+                    if len(act_idx) > 0:
+                        # Smyth EB variance moderation (df >= 2), floored at raw s2_eff so true signals are never shrunk upward
+                        if df_gene >= 2.0 and len(act_idx) >= 10:
+                            s2_post, d0_g, _, _ = smyth_eb_shrink(s2_eff[act_idx], np.full(len(act_idx), df_gene, dtype=np.float64))
+                            s2_mod = np.maximum(s2_post, s2_eff[act_idx]) if d0_g < 1e4 else s2_eff[act_idx]
+                        else:
+                            s2_mod = s2_eff[act_idx]
+                        t_g[act_idx] = proj_rob[act_idx] / np.sqrt(np.maximum(s2_mod, 1e-30))
+                        p_g_leaf[act_idx] = np.clip(2.0 * student_t.sf(np.abs(t_g[act_idx]), df=df_gene), 1e-300, 1.0)
+                    gene_leaf_pvals.append(p_g_leaf)
+                    abs_t = np.abs(t_g)
+                    upd = (p_g_leaf < gene_best_p) | ((p_g_leaf == gene_best_p) & (abs_t > gene_best_abs))
+                    gene_best_p[upd] = p_g_leaf[upd]
+                    gene_best_abs[upd] = abs_t[upd]
+                    gene_best_t[upd] = t_g[upd]
+                    gene_best_lfc[upd] = beta_g[upd]
 
+    # Exact pooled empirical p-values + plain unweighted BH q-values across active leaves
     leaf_pval = np.ones(M, dtype=np.float64)
     leaf_fdr = np.ones(M, dtype=np.float64)
     if len(active_leaves) > 0:
-        df_act = np.maximum(leaf_df_res[active_leaves], 1.0)
-        df_n_act = np.maximum(null_df[:, active_leaves], 1.0)
-        obs_piv = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(leaf_obs_F[active_leaves], 0.0)), df=df_act), 1e-300, 1.0))
-        sub_n = -np.log10(np.clip(2.0 * student_t.sf(np.sqrt(np.maximum(null_F[:, active_leaves], 0.0)), df=df_n_act), 1e-300, 1.0))
-        p_act = _empirical_pvals_pooled(obs_piv, sub_n)
-        leaf_pval[active_leaves] = p_act
-        leaf_fdr[active_leaves] = weighted_bh_qvals(p_act, weights=qm.leaf_masses[active_leaves])
+        act_arr = np.array(active_leaves, dtype=np.int64)
+        p_act = _empirical_pvals_pooled(leaf_obs_F[act_arr], null_F[:, act_arr])
+        leaf_pval[act_arr] = p_act
+        leaf_fdr[act_arr] = weighted_bh_qvals(p_act)
 
     leaf_sig = leaf_fdr <= alpha
     leaf_score = -np.log10(np.clip(leaf_pval, 1e-16, 1.0))
 
-    # Smooth continuous scores/magnitudes via P @ ...; exact Bayes MAP leaf BH q-value for FDR
     proj_mat = np.column_stack([leaf_score, leaf_shift_mag])
     cell_proj = project_leaf_values_streaming(Z, qm, proj_mat, device=device)
     cell_score = cell_proj[:, 0]
@@ -375,12 +461,10 @@ def test_intrinsic_state_shift(
     cell_fdr = np.clip(leaf_fdr[qm.cell_leaf_hard], 0.0, 1.0)
     cell_sig = cell_fdr <= alpha
 
-    # Exact per-gene Simes combination across all active leaves + BH across genes
     if len(gene_leaf_pvals) > 0:
         P_mat = np.vstack(gene_leaf_pvals)
-        P_clean = np.where(np.isnan(P_mat), 1.0, P_mat)
-        n_l = P_clean.shape[0]
-        P_sorted = np.sort(P_clean, axis=0)
+        n_l = P_mat.shape[0]
+        P_sorted = np.sort(P_mat, axis=0)
         ranks = np.arange(1, n_l + 1, dtype=np.float64)[:, None]
         gene_pval = np.clip(np.min((n_l / ranks) * P_sorted, axis=0), 1e-300, 1.0)
         gene_fdr = weighted_bh_qvals(gene_pval)

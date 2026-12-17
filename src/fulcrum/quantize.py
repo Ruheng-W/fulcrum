@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import numpy as np
+import scipy.sparse as sp
 
 
 def _resolve_torch_device(device: str):
@@ -361,23 +362,32 @@ def _streaming_accumulate_cpu(
             p_keep /= np.maximum(np.sum(p_keep, axis=1, keepdims=True), 1e-30)
 
             cell_map[start:end] = c_sorted[:, 0].astype(np.int32)
-            P_dense = np.zeros((nc, M), dtype=np.float64)
-            np.put_along_axis(P_dense, c_sorted, p_keep, axis=1)
+            wc = cell_weights[start:end]
+            dc = donor_codes[start:end]
+            # Exact O(nc * q_use^2) sparse CSR Gram + O(nc * q_use) bincount (zero dense nc x M buffer!)
+            indptr = np.arange(0, (nc + 1) * q_use, q_use, dtype=np.int32)
+            idx_flat = c_sorted.astype(np.int32, copy=False).ravel()
+            p_flat = p_keep.ravel()
+            P_csr = sp.csr_matrix((p_flat, idx_flat, indptr), shape=(nc, M))
+            Pw_csr = sp.csr_matrix(((p_keep * wc[:, None]).ravel(), idx_flat, indptr), shape=(nc, M))
+            G += (P_csr.T @ Pw_csr).toarray()
+            gid = np.repeat(dc.astype(np.int64), q_use) * M + idx_flat.astype(np.int64)
+            C_leaf += np.bincount(gid, weights=p_flat, minlength=D * M).reshape(D, M)
+            C2_leaf += np.bincount(gid, weights=p_flat * p_flat, minlength=D * M).reshape(D, M)
         else:
             lp = log_prior[None, :] - d2 * inv_2var[None, :]
             cell_map[start:end] = np.argmax(lp, axis=1).astype(np.int32)
             lp -= np.max(lp, axis=1, keepdims=True)
             P_dense = np.exp(np.maximum(lp, -50.0)).astype(np.float64)
             P_dense /= np.maximum(np.sum(P_dense, axis=1, keepdims=True), 1e-30)
-
-        wc = cell_weights[start:end]
-        dc = donor_codes[start:end]
-        G += (P_dense.T * wc) @ P_dense
-        P2 = P_dense * P_dense
-        for d in np.unique(dc):
-            md = dc == d
-            C_leaf[d] += np.sum(P_dense[md], axis=0)
-            C2_leaf[d] += np.sum(P2[md], axis=0)
+            wc = cell_weights[start:end]
+            dc = donor_codes[start:end]
+            G += (P_dense.T * wc) @ P_dense
+            P2 = P_dense * P_dense
+            for d in np.unique(dc):
+                md = dc == d
+                C_leaf[d] += np.sum(P_dense[md], axis=0)
+                C2_leaf[d] += np.sum(P2[md], axis=0)
 
     return C_leaf, C2_leaf, G, cell_map
 

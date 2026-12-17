@@ -52,6 +52,7 @@ def normal_bundle_macro_wfr_pullback(
     eigvecs_L: np.ndarray,
     tau_comp: float,
     batch_strata: np.ndarray | None = None,
+    sample_blocks: np.ndarray | None = None,
     device: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -158,18 +159,44 @@ def normal_bundle_macro_wfr_pullback(
     eps_wfr = max(global_iso, 0.05 * tau_kl, 1e-12)
     rho = tau_kl / (tau_kl + eps_wfr)
 
-    # Precompute global and per-stratum donor lists for exact Leave-One-Sample-Out barycenters ref_C^{(-d)}[s]:
-    # Aligns each sample d against all OTHER samples in its nuisance stratum s (for paired designs of size 2,
-    # couples treated <-> control directly; for single-stratum or continuous designs, uses global LOO!).
-    w_d_norm = 1.0 / (float(D) * donor_totals)
-    tot_c_sum = np.sum(dm_sums * w_d_norm[:, None, None], axis=0)
-    tot_m_sum = np.sum(dm_counts * w_d_norm[:, None], axis=0)
-    stratum_donors: dict[int, np.ndarray] = {}
+    # O(D) precomputed global, per-stratum, and per-block totals for Leave-One-Sample-Out / Leave-One-Block-Out
+    # barycenters ref_C^{(-d)}[s] (eliminates O(D^2) stratum re-summation at D=2,000..5,000!).
+    w_d_norm = 1.0 / donor_totals
+    dm_sums_w = dm_sums * w_d_norm[:, None, None]
+    dm_cnts_w = dm_counts * w_d_norm[:, None]
+    tot_c_sum = np.sum(dm_sums_w, axis=0)
+    tot_m_sum = np.sum(dm_cnts_w, axis=0)
+
+    blk_ids = np.arange(D, dtype=np.int64) if sample_blocks is None else np.asarray(sample_blocks)
+    uniq_blks, blk_inv = np.unique(blk_ids, return_inverse=True)
+    n_blks = len(uniq_blks)
+    blk_c_sum = np.zeros((n_blks, M_macro, K), dtype=np.float64)
+    blk_m_sum = np.zeros((n_blks, M_macro), dtype=np.float64)
+    blk_size = np.bincount(blk_inv, minlength=n_blks)
+    np.add.at(blk_c_sum, blk_inv, dm_sums_w)
+    np.add.at(blk_m_sum, blk_inv, dm_cnts_w)
+
+    stratum_totals: dict[int, tuple[np.ndarray, np.ndarray, int]] = {}
+    stratum_blk_totals: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, int]] = {}
     if batch_strata is not None:
         for s_val in np.unique(batch_strata):
+            si = int(s_val)
             d_in_s = np.where(batch_strata == s_val)[0]
-            if len(d_in_s) >= 2:
-                stratum_donors[int(s_val)] = d_in_s
+            s_blks = np.unique(blk_inv[d_in_s])
+            if len(s_blks) >= 2:
+                stratum_totals[si] = (
+                    np.sum(dm_sums_w[d_in_s], axis=0),
+                    np.sum(dm_cnts_w[d_in_s], axis=0),
+                    int(len(d_in_s)),
+                )
+                if sample_blocks is not None:
+                    for bi in s_blks:
+                        d_sb = d_in_s[blk_inv[d_in_s] == bi]
+                        stratum_blk_totals[(si, int(bi))] = (
+                            np.sum(dm_sums_w[d_sb], axis=0),
+                            np.sum(dm_cnts_w[d_sb], axis=0),
+                            int(len(d_sb)),
+                        )
 
     pulls_dm = np.zeros((D, M_macro, K), dtype=np.float32)
     birth_dm = np.zeros((D, M_macro), dtype=np.float64)
@@ -182,19 +209,29 @@ def normal_bundle_macro_wfr_pullback(
         a_w = donor_masses[d]
         a_w = a_w / max(float(np.sum(a_w)), 1e-12)
         J = len(a_w)
+        bi = int(blk_inv[d])
 
-        if batch_strata is not None and int(batch_strata[d]) in stratum_donors:
-            d_in_s = stratum_donors[int(batch_strata[d])]
-            others = d_in_s[d_in_s != d]
-            n_s = len(d_in_s)
-            wo = 1.0 / (float(len(others)) * donor_totals[others])
-            oc_sum = np.sum(dm_sums[others] * wo[:, None, None], axis=0)
-            om_sum = np.sum(dm_counts[others] * wo[:, None], axis=0)
-            loo_scale = float(n_s - 1) / float(n_s)
+        if batch_strata is not None and int(batch_strata[d]) in stratum_totals:
+            si = int(batch_strata[d])
+            sc_tot, sm_tot, n_s = stratum_totals[si]
+            if sample_blocks is not None:
+                sb_c, sb_m, n_sb = stratum_blk_totals[(si, bi)]
+                oc_sum = sc_tot - sb_c
+                om_sum = np.maximum(sm_tot - sb_m, 0.0)
+                loo_scale = float(max(n_s - n_sb, 1)) / float(n_s)
+            else:
+                oc_sum = sc_tot - dm_sums_w[d]
+                om_sum = np.maximum(sm_tot - dm_cnts_w[d], 0.0)
+                loo_scale = float(n_s - 1) / float(n_s)
         else:
-            oc_sum = tot_c_sum - dm_sums[d] * w_d_norm[d]
-            om_sum = np.maximum(tot_m_sum - dm_counts[d] * w_d_norm[d], 0.0)
-            loo_scale = float(D - 1) / float(D)
+            if sample_blocks is not None and n_blks >= 2:
+                oc_sum = tot_c_sum - blk_c_sum[bi]
+                om_sum = np.maximum(tot_m_sum - blk_m_sum[bi], 0.0)
+                loo_scale = float(max(D - int(blk_size[bi]), 1)) / float(D)
+            else:
+                oc_sum = tot_c_sum - dm_sums_w[d]
+                om_sum = np.maximum(tot_m_sum - dm_cnts_w[d], 0.0)
+                loo_scale = float(D - 1) / float(D)
         o_act = om_sum > 1e-12
         if not np.any(o_act):
             continue
