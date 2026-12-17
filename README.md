@@ -1,4 +1,4 @@
-# Fulcrum (v0.6.0)
+# Fulcrum (v0.7.0)
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/fulcrum/blob/main/paper/FULCRUM.pdf)
 
@@ -15,7 +15,7 @@ It handles real clinical designs: multiple covariates, splines, 3+ level omnibus
 ## Why Fulcrum?
 
 - **Clusters hide biology.** Cluster-based pseudobulk (DESeq2/edgeR, scCODA) misses sub-cluster rare states, continuous gradients and transitional cells.
-- **Neighborhood DA breaks under closure.** When one population expands 5×, Milo and CNA call 98.6–99.5% of unchanged cells falsely depleted. Fulcrum: 1.01%.
+- **Neighborhood DA breaks under closure.** When one population expands 5×, Milo and CNA call 98.6–99.5% of unchanged cells falsely depleted. Fulcrum: 1.06%.
 - **Abundance and expression get conflated.** Fulcrum reports both separately, with gene-level attribution for state shifts.
 
 ## How it works
@@ -32,12 +32,15 @@ $$
 5. **Donor-level testing.** A Poisson-lognormal GLMM with heteroscedasticity-robust variance and permutation or bootstrap nulls gives p-values and plain Benjamini–Hochberg q-values.
 6. **State shifts and genes.** Streamed sparse statistics test within-leaf expression shifts and rank the genes driving them, with no dense cell × gene matrix.
 
-## What's new in v0.6.0
+## What's new in v0.7.0
 
-- **Plain unweighted BH q-values:** wrong-cell-type share on a 4M-cell mega-atlas falls from 38.0% to 0.11%; rare 0.5% subpopulation TPR / FDP improves from 0.433 / 0.318 to 0.485 / 0.277.
-- **Unequal-variance robustness:** 9v3 permutation DA FWER falls from 43/100 to 8/100, and 20v10 from 17/100 to 2/100.
-- **Draw-blocked calibration:** 5M cells × 5,000 donors in 6.48 GB peak RAM (was 55.3 GB).
-- **Faster CPU and intrinsic paths:** 1M cells in 69.7 s on CPU (was 126s); 200k cells × 20,000 genes in 29.5 s and 2.50 GB (was 116s / 11.32 GB).
+- **Pivotal state-shift testing & Mundlak residualization:** Exact Box–Satterthwaite F-tail pivot and single-pass within-donor GCV-ridge unlock Hagai 2018 cross-species state shifts (0.0% → 20.8%, 54 leaves, 10 genes at FDR ≤ 0.05; 0/10 state and gene nulls) and lift Kang 2018 state detection from 89.8% to 94.9% (33 genes at FDR ≤ 0.05, up from 13).
+- **Stratum-anchored & global-safe gauge:** Stage-1 offsets anchor to each donor's nuisance stratum with scaled NB2 deviance; Stage-2 Cauchy IRWLS initializes at the weighted median; multi-DoF omnibus tests now include a multivariate Cauchy Stage-2 gauge; and WFR uses an O(D M) local Voronoi radius.
+- **Exact SURE & GLMM fixes:** Fixed the non-commuting SURE trace and hoisted its sandwich projection; skipped discarded ash EM on null draws (35× faster); added Fisher-scoring W₀² dispersion weighting, exact Mammen log-MGF centering, and design-based Kish df; and preserved exact permutation for pairwise categorical contrasts.
+- **Block-design scaling:** Preserved v0.6.1's `block_key` contrast-space leverage and within-block rotation with faster pairwise matrix contractions.
+- **Faster scaling:** 10M cells (D = 200) runs in 22.37 s GPU (was 26.45 s) at 2.16 GB VRAM; 100k cells runs in 3.69 s CPU (was 5.60 s).
+- **Trade-offs vs v0.6.0 (power):** Rare 0.5% TPR is 0.358 (was 0.485) while FDP drops to 0.191 (was 0.277; AUPRC 0.535 vs 0.544); Kang DA is 17.8% (was 9.7%); Smillie state is 72.6% (was 86.0%, DA 61.1 s vs 19.0 s); Zhang DA is 47.4% (was 59.7%).
+- **Trade-offs vs v0.6.0 (nulls):** Real-patient shuffles are 3/40 (was 1/40; Hagai DA 2/10, Smillie 1/10); unequal-variance DA nulls are 9/100 (9v3), 8/100 (20v10), 7/100 (6v6), and 3/100 (9v3 equal).
 - Full notes in [CHANGELOG.md](CHANGELOG.md).
 
 ## Installation
@@ -99,26 +102,25 @@ res = fl.fit_arrays(
 
 ## Benchmarks
 
-All numbers come from the locked v0.6.0 benchmark suite (27/27 CPU and CUDA tests passing), using every cell in every dataset.
+All numbers come from the v0.7.0 benchmark suite (38/38 CPU and CUDA tests passing), using every cell in every dataset.
 
 ### Calibration and compositional closure
 
-![Fulcrum v0.6.1 Calibration and Closure](figures/fig1_calibration_and_closure.png)
+![Fulcrum Calibration and Closure](figures/fig1_calibration_and_closure.png)
 
 | Null design (α = 0.05) | False-positive runs |
 |---|---:|
-| Imbalanced + batch, D = 24, 100 seeds | **4/100** (0.040) |
-| Small D and continuous covariates, 400 seeds | **7/400** (0.0175) |
-| Unequal-variance state nulls, 6 designs, 300 seeds | **23/300** (0.077) |
-| Repeated biopsies, 12 patients × 3, with `block_key` | **0/20** (7/20 without) |
+| Imbalanced + batch, D = 24, 100 seeds | **2/100** (0.020) |
+| Small D and continuous covariates, 400 seeds | **9/400** (0.0225) |
+| Unequal-variance state nulls, 6 designs, 300 seeds | **24/300** (0.080) |
 | Kang 2018, 8 control donors shuffled | **1/15** (0.067) |
-| 40 real-patient label shuffles across 4 cohorts | **1/40** (0.025) |
+| 40 real-patient label shuffles across 4 cohorts | **3/40** (0.075) |
 
 **Extreme closure trap** (one population expands from 50% to 83.3%; 10 seeds Fulcrum, 3 seeds others):
 
 | Method | Unchanged false calls | TPR | AUPRC |
 |---|---:|---:|---:|
-| **Fulcrum** (2.11s) | **1.01%** | 1.000 | 1.000 |
+| **Fulcrum** (2.57s) | **1.06%** | 1.000 | 1.000 |
 | Milo (k=30) | 98.6% | 0.008 | 0.431 |
 | Milo (k=100) | 99.4% | 0.001 | 0.430 |
 | CNA | 99.5% | 0.971 | 0.656 |
@@ -129,37 +131,37 @@ Pseudobulk DESeq2 and scCODA need discrete pre-clustering and miss embedded rare
 
 ### Power and abundance vs state decomposition
 
-![Fulcrum v0.6.1 Power and Decomposition](figures/fig2_power_and_decomposition.png)
+![Fulcrum Power and Decomposition](figures/fig2_power_and_decomposition.png)
 
 | Benchmark (10 seeds Fulcrum, 3 others) | Metric | **Fulcrum** | Milo (k=30) | Milo (k=100) | CNA | PB-DESeq2 |
 |---|---|---:|---:|---:|---:|---:|
-| Rare 0.5% subpopulation (oracle AUPRC 0.825) | AUPRC / TPR (FDP) | **0.544 / 0.485** (0.277) | 0.244 / 0.010 (0.033) | 0.153 / 0.004 (0.000) | 0.232 / 0.000 (0.000) | 0.022 / 0.000 (0.000) |
-| Continuous gradient | AUPRC / TPR (null-branch FP) | **0.982 / 0.994** (0.012) | 0.966 / 0.526 (0.000) | 0.989 / 0.908 (0.000) | 0.959 / 0.914 (0.024) | 0.962 / 0.985 (0.083) |
-| Extreme closure (50% → 83%) | AUPRC / TPR (unchanged FP) | **1.000 / 1.000** (0.010) | 0.431 / 0.008 (0.986) | 0.430 / 0.001 (0.994) | 0.656 / 0.971 (0.995) | 1.000 / 1.000 (0.032) |
-| Multi-covariate confounded | AUPRC / TPR (FDP) | **1.000 / 0.999** (0.038) | 0.958 / 0.276 (0.003) | 0.999 / 0.972 (0.011) | 0.954 / 0.874 (0.117) | 1.000 / 1.000 (0.116) |
+| Rare 0.5% subpopulation (oracle AUPRC 0.825) | AUPRC / TPR (FDP) | **0.535 / 0.358** (0.191) | 0.244 / 0.010 (0.033) | 0.153 / 0.004 (0.000) | 0.232 / 0.000 (0.000) | 0.022 / 0.000 (0.000) |
+| Continuous gradient | AUPRC / TPR (null-branch FP) | **0.985 / 0.997** (0.014) | 0.966 / 0.526 (0.000) | 0.989 / 0.908 (0.000) | 0.959 / 0.914 (0.024) | 0.962 / 0.985 (0.083) |
+| Extreme closure (50% → 83%) | AUPRC / TPR (unchanged FP) | **1.000 / 1.000** (0.011) | 0.431 / 0.008 (0.986) | 0.430 / 0.001 (0.994) | 0.656 / 0.971 (0.995) | 1.000 / 1.000 (0.032) |
+| Multi-covariate confounded | AUPRC / TPR (FDP) | **1.000 / 0.997** (0.038) | 0.958 / 0.276 (0.003) | 0.999 / 0.972 (0.011) | 0.954 / 0.874 (0.117) | 1.000 / 1.000 (0.116) |
 
 - **Pure abundance change:** DA TPR 0.999 with 0 false genes. **Pure state change:** 0.0000 DA FP, state TPR 0.998, gene AUPRC 1.000.
-- **Shift that also moves cells in the embedding (60 seeds):** false DA falls from 97.9% with `align="none"` to 0.000% with `align="auto"`, keeping 100.0% state TPR.
-- **Kang 2018 PBMC IFN-β** (24,673 cells, 8 paired donors): 89.8% intrinsic state shift with low abundance calls (9.7%), recovering ISG20, B2M, LY6E, TNFSF10, IFI6, ISG15, SNX2, IFIT3, PLSCR1 and OASL.
+- **Shift that also moves cells in the embedding (60 seeds):** false DA falls from 97.9% with `align="none"` to 0.10% mean (0.00% median) with `align="auto"`, keeping 100.0% state TPR.
+- **Kang 2018 PBMC IFN-β** (24,673 cells, 8 paired donors): 94.9% intrinsic state shift (33 genes at FDR ≤ 0.05) and 17.8% DA calls, recovering LY6E, TMSB10, IFIT3, ISG20, CXCL10, TNFSF10, ISG15, IFI6, IL1RN and GBP4.
 
 ### Held-out clinical atlases and scale
 
-![Fulcrum v0.6.1 Clinical Atlases and 10M Scaling](figures/fig3_clinical_and_scale.png)
+![Fulcrum Clinical Atlases and 10M Scaling](figures/fig3_clinical_and_scale.png)
 
 | Cohort | Cells, samples | DA time (GPU) | Main findings | Shuffled null |
 |---|---|---:|---|---:|
-| Stephenson 2021 COVID-19 PBMC | 59,873 (public subset), 113 patients | 12.8s | Plasmablasts up (+1.42); myeloid DCs down (-1.42); 95.3% state sig | **0/10** |
-| Hagai 2018 4-species LPS | 77,642, 25 samples | 57.5s | 3.3% DA sig; conservative on df = 3 species strata | **1/10** DA, **0/10** state, **0/10** gene |
-| Smillie 2019 ulcerative colitis | 235,229, 56 samples | 19.0s | 35.3% DA sig, 86.0% state sig; mast cells up (+1.12), absorptive cells down (-1.15) | **0/10** |
-| Zhang 2021 breast cancer (TNBC) | 489,490, 78 samples | 22.0s | Tumor vs blood: 59.7% DA sig; B cells (+2.08) and T cells (+1.60) enriched | **0/10** |
+| Stephenson 2021 COVID-19 PBMC | 59,873 (public subset), 113 patients | 13.3s | Plasmablasts up (+1.53); myeloid DCs down (-1.48); 96.8% state sig | **0/10** |
+| Hagai 2018 4-species LPS | 77,642, 25 samples | 61.6s | 18.2% DA sig; 20.8% state sig (54 leaves, 10 genes at FDR ≤ 0.05) | **2/10** DA, **0/10** state, **0/10** gene |
+| Smillie 2019 ulcerative colitis | 235,229, 56 samples | 61.1s | 37.0% DA sig, 72.6% state sig; mast cells up (+1.31), absorptive cells down (-0.77) | **1/10** |
+| Zhang 2021 breast cancer (TNBC) | 489,490, 78 samples | 21.6s | Tumor vs blood: 47.4% DA sig; B cells (+2.43) and T cells (+1.02) enriched | **0/10** |
 
-- **10M cells** (D = 200) in 26.45s with 2.16 GB VRAM on one GPU; 1M cells in 6.15s.
-- **4M cells, 200 donors:** 71.0s, 5.53 GB RAM, 100.0% TPR, 0.11% wrong-cell-type share.
-- **5M cells, 5,000 donors:** 6.48 GB peak RAM, 0.000% null calls.
+- **10M cells** (D = 200) in 22.37s with 2.16 GB VRAM on one GPU; 1M cells in 5.74s; 100k cells in 3.69s CPU / 2.73s GPU.
+- **4M cells, 200 donors (v0.6.0):** 71.0s, 5.53 GB RAM, 100.0% TPR, 0.11% wrong-cell-type share.
+- **5M cells, 5,000 donors (v0.6.0):** 6.48 GB peak RAM, 0.000% null calls.
 
 ## Limitations
 
-- **Cell-level FDP at fuzzy boundaries.** Rare-state and gradient boundaries exceed nominal FDP (0.277 and 0.195); even a Bayes oracle is capped at AUPRC 0.825. Global-null FWER stays calibrated.
+- **Cell-level FDP at fuzzy boundaries.** Rare-state and gradient boundaries exceed nominal FDP (0.191 and 0.200); even a Bayes oracle is capped at AUPRC 0.825. Global-null FWER stays calibrated.
 - **Very small designs.** A leaf seen only in one 3-vs-3 stratum has just 10 permutations (minimum p 0.10), so it has no state power at α = 0.05; extreme small-arm heteroscedasticity gives ~8–12% FWER.
 - **Gene table is exploratory.** It is conservative on small cohorts; for formal pseudobulk DE, pair Fulcrum's leaves with a count-based DE model.
 - **Alignment envelope.** Displacements of ≥ 5 SD read as new states, and global staining-intensity changes need per-slide normalization first.
@@ -172,8 +174,8 @@ Fulcrum exposes zero dataset-specific tuning knobs. The main fixed conventions i
 | Module | Fixed constants | Role |
 |---|---|---|
 | `quantize.py` | Top min(3, k_act) axes; 256 histogram bins; 3 deterministic EM starts (Ward, q05, q95; 35 iterations); variance floor max(0.05 v₁, 4 dx²); GPU dispatch at N ≥ 50,000 / n ≥ 16,384 | Bonferroni-corrected axis search; GPU thresholds are runtime switches computing identical math |
-| `gauge.py` | Cauchy weight w / (1 + z²); 30 / 25 IRWLS max steps; 11-component (1 + 10) symmetric ash EM, 25 iterations; support weight 1 − exp(−N_eff ω_m); Kish donor fraction | Bounded-influence gauge and sign-preserving shrinkage, no majority-null floor |
-| `wfr.py` | r_cut = 0.5 d_inter; ε = max(global_iso, 0.05 τ_KL); 120 log-Sinkhorn iterations (tol 1e-5) | Voronoi midpoint scale; 5% entropic floor guarantees convergence |
+| `gauge.py` | Cauchy weight w / (1 + z²) with scaled NB2 deviance; 30 / 25 / 20 IRWLS max steps; 11-component (1 + 10) symmetric ash EM, 25 iterations; support weight 1 − exp(−N_eff ω_m); Kish donor fraction | Stratum-anchored Stage-1, weighted-median Stage-2 (plus q-D multivariate Cauchy), and sign-preserving shrinkage |
+| `wfr.py` | r_cut(j) = 0.5 d_NN,j (co-occurrence-weighted); ε = max(global_iso, 0.05 τ_KL); 120 log-Sinkhorn iterations (tol 1e-5) | Local Voronoi midpoint scale (O(D M) memory); 5% entropic floor guarantees convergence |
 | `glmm.py` | 16 damped IRLS (0.7/0.3) and 8 Laplace Newton steps; σ²₀ in [0.0, 4.0]; φ_raw ≥ 1e-4; φ_min in [1e-3, 1.0]; leverage ≤ 0.90; d₀ ≤ 1e6 | Numerical stability for the Laplace GLMM and Smyth EB |
 | `calibration.py`, `intrinsic.py` | b_exact ≥ 32; tie tolerance 1e-12; leverage guards 1 − 1e-4 (HC2) and 1 − 1e-6 (LOO gene); 250 draws by default; 64 MB draw blocks; 8,192-row chunks | Exact-permutation support and memory tiling |
 
@@ -187,7 +189,7 @@ See [`CITATION.cff`](CITATION.cff), or use:
 @software{tarashansky2026fulcrum,
   author  = {Tarashansky, Alexander},
   title   = {Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference},
-  version = {0.6.0},
+  version = {0.7.0},
   year    = {2026},
   url     = {https://github.com/openevidence/fulcrum}
 }

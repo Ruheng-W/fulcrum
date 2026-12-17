@@ -138,7 +138,28 @@ def build_design_matrix(
         target_cols = [0]
         nz_c = np.where(np.abs(c_vec) > 1e-12)[0]
         target_is_cat = all(col_is_cat[j] for j in nz_c)
+        # Keep nuisance-row strata iff every stratum either carries zero residual contrast weight
+        # or contains at least two distinct target values (guarantees no target level is ever isolated
+        # into its own stratum in WFR pullback or Stage-1 offsets, across 3+-level, cross-term, and
+        # interaction-term contrasts alike).
         batch_strata = None
+        if all(col_is_cat) and P >= 2:
+            keys = [tuple(np.round(X[d, 1:], 6)) for d in range(D)]
+            keys_arr = np.empty(len(keys), dtype=object)
+            keys_arr[:] = keys
+            _, cand_strata = np.unique(keys_arr, return_inverse=True)
+            cand_strata = cand_strata.astype(np.int32)
+            x_t = X[:, 0]
+            Q0, _, _ = np.linalg.svd(X[:, 1:], full_matrices=False)
+            x_res = x_t - Q0 @ (Q0.T @ x_t)
+            safe_strata = True
+            for s_val in np.unique(cand_strata):
+                grp = np.where(cand_strata == s_val)[0]
+                if float(np.max(np.abs(x_res[grp]))) > 1e-9 and len(np.unique(np.round(x_t[grp], 6))) < 2:
+                    safe_strata = False
+                    break
+            if safe_strata:
+                batch_strata = cand_strata
         return X, col_names, target_cols, batch_strata, target_is_cat, contrast_label
 
     if not has_intercept:
@@ -389,8 +410,10 @@ def fit_null_only_batch(
         rel = (C - mu0) / mu0
         pois_var = kappa / mu0
         denom_h = np.maximum(1.0 - h0, 0.1)
-        excess = np.maximum(rel * rel / denom_h - pois_var, 0.0)
-        sigma2_0 = np.clip(np.mean(excess, axis=0), 0.0, 4.0)
+        # Exact Fisher-scoring inverse-variance weight W0^2 (prevents structural-zero mu0<<1 donors from crushing sigma2_0)
+        excess = rel * rel / denom_h - pois_var
+        w_mom = W0 * W0
+        sigma2_0 = np.clip(np.sum(w_mom * excess, axis=0) / np.maximum(np.sum(w_mom, axis=0), 1e-30), 0.0, 4.0)
 
         dev = float(np.mean(W0 * rel * rel))
         if abs(prev_dev - dev) < 1e-6 * max(prev_dev, 1.0):

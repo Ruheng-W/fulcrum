@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import math
 import numpy as np
 import scipy.sparse as sp
-from scipy.stats import t as student_t
+from scipy.stats import t as student_t, f as f_dist
 from .quantize import QuantizedManifold, project_leaf_values_streaming
 from .glmm import smyth_eb_shrink
 from .calibration import (
@@ -80,8 +80,14 @@ def _stream_leaf_sufficient_stats(
     """
     n_m, K = Z_m.shape
     G = int(X_expr.shape[1])
-    Zc = Z_m - np.mean(Z_m, axis=0, keepdims=True)
-    U, s, _ = np.linalg.svd(Zc, full_matrices=False)
+    # Single-pass Mundlak within-donor GCV-ridge: center Z within each donor so between-donor
+    # unaligned intrinsic shifts cannot be absorbed into the within-leaf slope B_w.
+    S_don_Z = np.zeros((n_pres, K), dtype=np.float64)
+    np.add.at(S_don_Z, d_local, Z_m)
+    Z_bar = S_don_Z / np.maximum(n_sub[:, None], 1.0)
+    zbar = np.sum(S_don_Z, axis=0) / float(n_m)
+    Zw = Z_m - Z_bar[d_local]
+    U, s, Vt = np.linalg.svd(Zw, full_matrices=False)
     s2 = s * s
     r_k = len(s2)
 
@@ -130,51 +136,49 @@ def _stream_leaf_sufficient_stats(
             np.add.at(S_don_Y, dc, arr)
 
     ybar = y_sum / float(n_m)
-    ss_y_tot = max(sum_y2 - float(n_m) * float(np.dot(ybar, ybar)), 0.0)
+    Y_bar = S_don_Y / np.maximum(n_sub[:, None], 1.0)
+    ss_y_within = max(sum_y2 - float(np.sum(n_sub[:, None] * (Y_bar * Y_bar))), 0.0)
 
-    if r_k == 0 or s2[0] <= 1e-12:
-        R_bar = (S_don_Y - n_sub[:, None] * ybar[None, :]) / np.maximum(n_sub[:, None], 1.0)
-        ss_between = float(np.sum(n_sub[:, None] * (R_bar * R_bar)))
-        return R_bar, max(ss_y_tot - ss_between, 0.0)
+    if r_k == 0 or s2[0] <= 1e-12 or n_m <= n_pres + 1:
+        return Y_bar - ybar[None, :], ss_y_within
 
-    # Exact U^T Y_c = U^T Y - (U^T 1) ybar^T
-    u_col_sum = np.sum(U, axis=0)
-    UtYc = UtY_raw - np.outer(u_col_sum, ybar)  # (r_k, G)
-    proj_ss = np.sum(UtYc * UtYc, axis=1)       # (r_k,)
+    pos_s = s > 1e-10 * s[0]
+    if not np.any(pos_s):
+        return Y_bar - ybar[None, :], ss_y_within
+    s_p = s[pos_s]
+    s2_p = s2[pos_s]
+    Vt_p = Vt[pos_s]
+    S_don_Up = np.zeros((n_pres, int(np.sum(pos_s))), dtype=np.float64)
+    np.add.at(S_don_Up, d_local, U[:, pos_s])
+    UtYw = UtY_raw[pos_s] - S_don_Up.T @ Y_bar
+    proj_ss = np.sum(UtYw * UtYw, axis=1)
 
-    # Exact GCV-ridge selection using ONLY (r_k,) proj_ss and scalar ss_y_tot (bit-identical to dense!)
-    lams = np.concatenate([np.geomspace(1e-3 * s2[0], 1e4 * s2[0], 36), [np.inf]])
+    df_w_tot = float(n_m - n_pres)
+    lams = np.concatenate([np.geomspace(1e-3 * s2_p[0], 1e4 * s2_p[0], 36), [np.inf]])
     best_lam = np.inf
     best_gcv = np.inf
     for lam in lams:
         if np.isinf(lam):
-            filt = np.zeros_like(s2)
-            eff_df = 1.0
+            filt = np.zeros_like(s2_p)
+            eff_df = 0.0
         else:
-            filt = s2 / (s2 + lam)
-            eff_df = 1.0 + float(np.sum(filt))
-        rss = max(ss_y_tot - float(np.sum((2.0 * filt - filt * filt) * proj_ss)), 0.0)
-        denom = max(1.0 - eff_df / float(n_m), 1e-6)
+            filt = s2_p / (s2_p + lam)
+            eff_df = float(np.sum(filt))
+        rss = max(ss_y_within - float(np.sum((2.0 * filt - filt * filt) * proj_ss)), 0.0)
+        denom = max(1.0 - eff_df / df_w_tot, 1e-6)
         gcv = rss / (denom * denom)
         if gcv < best_gcv:
             best_gcv = gcv
             best_lam = float(lam)
 
     if np.isinf(best_lam):
-        R_bar = (S_don_Y - n_sub[:, None] * ybar[None, :]) / np.maximum(n_sub[:, None], 1.0)
-        ss_R_tot = ss_y_tot
-    else:
-        filt = s2 / (s2 + best_lam)
-        # S_don @ U (n_pres, r_k) — tiny matrix!
-        S_don_U = np.zeros((n_pres, r_k), dtype=np.float64)
-        np.add.at(S_don_U, d_local, U)
-        R_sum = S_don_Y - n_sub[:, None] * ybar[None, :] - (S_don_U * filt[None, :]) @ UtYc
-        R_bar = R_sum / np.maximum(n_sub[:, None], 1.0)
-        # Exact Pythagorean residual SS: ||Y_c - U diag(filt) U^T Y_c||_F^2
-        ss_R_tot = max(ss_y_tot - float(np.sum((2.0 * filt - filt * filt) * proj_ss)), 0.0)
+        return Y_bar - ybar[None, :], ss_y_within
 
-    ss_between = float(np.sum(n_sub[:, None] * (R_bar * R_bar)))
-    ss_within = max(ss_R_tot - ss_between, 0.0)
+    filt = s2_p / (s2_p + best_lam)
+    coef_s = s_p / (s2_p + best_lam)
+    Z_bar_proj = ((Z_bar - zbar[None, :]) @ Vt_p.T) * coef_s[None, :]
+    R_bar = (Y_bar - ybar[None, :]) - Z_bar_proj @ UtYw
+    ss_within = max(ss_y_within - float(np.sum((2.0 * filt - filt * filt) * proj_ss)), 0.0)
     return R_bar, ss_within
 
 
@@ -261,8 +265,9 @@ def test_intrinsic_state_shift(
         perm_Xp = None
 
     leaf_obs_F = np.zeros(M, dtype=np.float64)
+    leaf_obs_T = np.zeros(M, dtype=np.float64)
     leaf_shift_mag = np.zeros(M, dtype=np.float64)
-    null_F = np.zeros((B_eff, M), dtype=np.float64)
+    null_T = np.full((B_eff, M), np.nan, dtype=np.float64)
     active_leaves: list[int] = []
 
     gene_leaf_pvals: list[np.ndarray] = []
@@ -352,7 +357,18 @@ def test_intrinsic_state_shift(
         else:
             G_loc = None
 
-        def _hc2_stat_from_U(U_mat: np.ndarray) -> tuple[float, float]:
+        # Strictly contrast-blind Srivastava (2005) unbiased effective gene rank p_eff for Box-Satterthwaite F-tail pivot
+        df0_m = float(n_pres - r0)
+        if df0_m >= 2.0:
+            tr1 = float(np.trace(G_sub))
+            tr2 = float(np.sum(G_sub * G_sub))
+            a1 = tr1 / df0_m
+            a2 = max(tr2 - (tr1 * tr1) / df0_m, 0.0) / ((df0_m - 1.0) * (df0_m + 2.0))
+            p_eff_m = float(np.clip((a1 * a1) / max(a2, 1e-30), 1.0, float(G))) if a1 > 1e-30 else 1.0
+        else:
+            p_eff_m = 1.0
+
+        def _hc2_stat_from_U(U_mat: np.ndarray) -> tuple[float, float, float]:
             # U_mat: (n_pres, q) orthonormal
             GU = G_sub @ U_mat  # (n_pres, q)
             ss_c = max(float(np.sum(U_mat * GU)), 0.0)
@@ -386,10 +402,19 @@ def test_intrinsic_state_shift(
                     v_eff = max(float(np.sum(h_p * e2_d / (1.0 - h_f))), 1e-12 * ss_tot)
                 else:
                     v_eff = max((ss_tot - ss_c) * float(q) / df_m, 1e-12 * ss_tot)
-            return ss_c / v_eff, ss_c
+            if G_loc is not None:
+                w_g = G_loc @ (h_p / float(q))
+                df_cap_l = max(float(G_loc.shape[0] - q - 1), 1.0)
+                df_den_l = float(np.clip((np.sum(w_g) ** 2) / max(float(np.sum(w_g * w_g)), 1e-12) - float(q), 1.0, df_cap_l))
+            else:
+                w_h = h_p / float(q)
+                df_den_l = float(np.clip((np.sum(w_h) ** 2) / max(float(np.sum(w_h * w_h)), 1e-12) - float(q), 1.0, df_m))
+            return ss_c / v_eff, ss_c, df_den_l
 
-        F_m, ss_cond = _hc2_stat_from_U(U_xp)
+        F_m, ss_cond, df_den_obs = _hc2_stat_from_U(U_xp)
+        d1_m = float(q) * p_eff_m
         leaf_obs_F[m] = F_m
+        leaf_obs_T[m] = float(-f_dist.logsf(max(F_m, 0.0), d1_m, df_den_obs * p_eff_m))
         leaf_shift_mag[m] = math.sqrt(ss_cond / max(float(G), 1.0))
         active_leaves.append(m)
 
@@ -414,7 +439,9 @@ def test_intrinsic_state_shift(
                 v_hc2_b = np.sum(u2 * e2_b / np.maximum(1.0 - h_f_b, 1e-4), axis=1)
                 v_pool_b = np.maximum(ss_tot - ss_c_b, 1e-12 * ss_tot) / df_m
                 v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
-                null_F[valid_b, m] = ss_c_b / v_eff_b
+                F_b = ss_c_b / v_eff_b
+                df_den_b = np.clip((np.sum(u2, axis=1) ** 2) / np.maximum(np.sum(u2 * u2, axis=1), 1e-12) - 1.0, 1.0, df_m)
+                null_T[valid_b, m] = -f_dist.logsf(np.maximum(F_b, 0.0), d1_m, df_den_b * p_eff_m)
         else:
             # General multi-DoF (q >= 2) or block-clustered HC2 null draws (identical _hc2_stat_from_U studentization)
             if not use_perm and has_blocks and G_loc is not None:
@@ -455,7 +482,8 @@ def test_intrinsic_state_shift(
                 Z_o = Z_b - Q0 @ (Q0.T @ Z_b)
                 Ub_i, sb_i, _ = np.linalg.svd(Z_o, full_matrices=False)
                 if len(sb_i) >= q and float(sb_i[-1]) > 1e-8:
-                    null_F[bi, m], _ = _hc2_stat_from_U(Ub_i[:, :q])
+                    F_bi, _, df_den_bi = _hc2_stat_from_U(Ub_i[:, :q])
+                    null_T[bi, m] = float(-f_dist.logsf(max(F_bi, 0.0), d1_m, df_den_bi * p_eff_m))
 
         # Per-gene attribution (1-DoF signed LOO+HC3 with cluster-robust block SE when block_key is set + Smyth EB moderation)
         if q == 1:
@@ -504,8 +532,8 @@ def test_intrinsic_state_shift(
                     if len(act_idx) > 0:
                         # Smyth EB variance moderation (df >= 2), floored at raw s2_eff so true signals are never shrunk upward
                         if df_gene >= 2.0 and len(act_idx) >= 10:
-                            s2_post, d0_g, _, _ = smyth_eb_shrink(s2_eff[act_idx], np.full(len(act_idx), df_gene, dtype=np.float64))
-                            s2_mod = np.maximum(s2_post, s2_eff[act_idx]) if d0_g < 1e4 else s2_eff[act_idx]
+                            s2_post, _, _, _ = smyth_eb_shrink(s2_eff[act_idx], np.full(len(act_idx), df_gene, dtype=np.float64))
+                            s2_mod = np.maximum(s2_post, s2_eff[act_idx])
                         else:
                             s2_mod = s2_eff[act_idx]
                         t_g[act_idx] = proj_rob[act_idx] / np.sqrt(np.maximum(s2_mod, 1e-30))
@@ -523,7 +551,7 @@ def test_intrinsic_state_shift(
     leaf_fdr = np.ones(M, dtype=np.float64)
     if len(active_leaves) > 0:
         act_arr = np.array(active_leaves, dtype=np.int64)
-        p_act = _empirical_pvals_pooled(leaf_obs_F[act_arr], null_F[:, act_arr])
+        p_act = _empirical_pvals_pooled(leaf_obs_T[act_arr], null_T[:, act_arr])
         leaf_pval[act_arr] = p_act
         leaf_fdr[act_arr] = weighted_bh_qvals(p_act)
 

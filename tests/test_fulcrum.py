@@ -79,15 +79,21 @@ def test_determinism_cpu():
 
 
 def test_closure_trap_invariance():
-    # Extreme 50% -> 83.3% (5x expansion of CT0, 7 unchanged clusters)
-    adata = _make_toy_cohort(seed=2, n_donors=18, n_clusters=8, expand_ct0=5.0, base_ct0=0.50)
-    r = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", alpha=0.05, seed=0, device="cpu")
-    ct0 = (adata.obs["cell_type"] == "CT0").values
-    unch = ~ct0
-    assert r.da_sig[ct0].mean() >= 0.95
-    assert r.da_sig[unch].mean() <= 0.05
-    assert abs(float(np.median(r.da_lfc[unch]))) < 0.35
-    assert float(np.median(r.da_lfc[ct0])) > 1.5
+    # Extreme 50% -> 83.3% (5x expansion of CT0, 7 unchanged clusters; 5 consecutive seeds 0..4)
+    tprs, fps, med_u, med_0 = [], [], [], []
+    for s in range(5):
+        adata = _make_toy_cohort(seed=s, n_donors=18, n_clusters=8, expand_ct0=5.0, base_ct0=0.50)
+        r = fl.fit(adata, design="~ condition + batch", sample_key="donor", contrast="condition", alpha=0.05, seed=0, device="cpu")
+        ct0 = (adata.obs["cell_type"] == "CT0").values
+        unch = ~ct0
+        tprs.append(float(r.da_sig[ct0].mean()))
+        fps.append(float(r.da_sig[unch].mean()))
+        med_u.append(abs(float(np.median(r.da_lfc[unch]))))
+        med_0.append(float(np.median(r.da_lfc[ct0])))
+    assert float(np.mean(tprs)) >= 0.95
+    assert float(np.mean(fps)) <= 0.05
+    assert float(np.mean(med_u)) < 0.35
+    assert float(np.mean(med_0)) > 1.5
 
 
 def test_abundance_vs_intrinsic_decomposition():
@@ -183,7 +189,7 @@ def test_cuda_parity_if_available():
 def test_coupled_embedding_intrinsic_shift_alignment():
     """Pure intrinsic shift displaced 2.5 per-axis SDs in the normal bundle aligns via WFR across multiple seeds."""
     da_fps_none, da_fps_auto, st_tprs, st_fps_other, aligned_count = [], [], [], [], 0
-    for s in range(5):
+    for s in range(20):
         rng = np.random.default_rng(10 + s)
         n_cl, K, D, G = 8, 20, 16, 100
         centers = rng.normal(0, 1, size=(n_cl, K))
@@ -229,7 +235,7 @@ def test_coupled_embedding_intrinsic_shift_alignment():
         st_fps_other.append(float(r_al.state_sig[~m_ct1].mean()))
         aligned_count += int(r_al.did_align)
 
-    assert aligned_count == 5
+    assert aligned_count == 20
     assert float(np.mean(da_fps_none)) >= 0.95
     assert float(np.mean(da_fps_auto)) <= 0.02
     assert float(np.median(da_fps_auto)) <= 0.05
@@ -810,25 +816,33 @@ def test_streamed_sparse_intrinsic_parity_and_backed_anndata(tmp_path):
     R_bar_st, ss_w_st = _stream_leaf_sufficient_stats(Ym_sp, np.arange(n_m), Zm, dl_loc, len(nsub), nsub.astype(float), chunk_size=64)
 
     Yd = Ym_sp.toarray()
-    Zc = Zm - Zm.mean(0)
-    Yc = Yd - Yd.mean(0)
-    U, s, _ = np.linalg.svd(Zc, full_matrices=False)
+    n_p = len(nsub)
+    Zb = np.zeros((n_p, K_m)); np.add.at(Zb, dl_loc, Zm); Zb /= nsub[:, None]
+    Yb = np.zeros((n_p, G_m)); np.add.at(Yb, dl_loc, Yd); Yb /= nsub[:, None]
+    Zw = Zm - Zb[dl_loc]
+    Yw = Yd - Yb[dl_loc]
+    U, s, Vt = np.linalg.svd(Zw, full_matrices=False)
+    pos = s > 1e-10 * s[0]
+    U, s, Vt = U[:, pos], s[pos], Vt[pos]
     s2 = s * s
-    UtY = U.T @ Yc
-    ss_y = float(np.sum(Yc * Yc))
+    UtY = U.T @ Yw
+    ss_y = float(np.sum(Yw * Yw))
     best_l, best_g = np.inf, np.inf
     for lam in np.concatenate([np.geomspace(1e-3 * s2[0], 1e4 * s2[0], 36), [np.inf]]):
         f = np.zeros_like(s2) if np.isinf(lam) else s2 / (s2 + lam)
-        edf = 1.0 + float(f.sum())
-        g = max(ss_y - float(np.sum((2 * f - f * f) * np.sum(UtY * UtY, 1))), 0.0) / (max(1.0 - edf / n_m, 1e-6) ** 2)
+        edf = float(f.sum())
+        g = max(ss_y - float(np.sum((2 * f - f * f) * np.sum(UtY * UtY, 1))), 0.0) / (max(1.0 - edf / (n_m - n_p), 1e-6) ** 2)
         if g < best_g:
             best_g = g
             best_l = lam
-    R_d = Yc if np.isinf(best_l) else Yc - (U * (s2 / (s2 + best_l))[None, :]) @ UtY
-    R_bar_d = np.zeros_like(R_bar_st)
-    np.add.at(R_bar_d, dl_loc, R_d)
-    R_bar_d /= nsub[:, None]
-    ss_w_d = float(np.sum((R_d - R_bar_d[dl_loc]) ** 2))
+    if np.isinf(best_l):
+        R_bar_d = Yb - Yd.mean(0, keepdims=True)
+        ss_w_d = ss_y
+    else:
+        Bw = Vt.T @ ((s / (s2 + best_l))[:, None] * UtY)
+        R_bar_d = (Yb - Yd.mean(0, keepdims=True)) - (Zb - Zm.mean(0, keepdims=True)) @ Bw
+        Rw = Yw - Zw @ Bw
+        ss_w_d = float(np.sum(Rw * Rw))
     assert np.max(np.abs(R_bar_st - R_bar_d)) < 1e-12
     assert abs(ss_w_st - ss_w_d) < 1e-10
 
@@ -1303,3 +1317,213 @@ def test_within_and_between_block_rotation_calibration():
         assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
         hits_mix += int(r.state_sig.any())
     assert hits_mix <= 2, f"Mixed singleton+multi-biopsy rotation null anti-conservative: {hits_mix}/10"
+
+def test_exact_noncommuting_sure_trace_and_hoisted_projection():
+    """Verify exact tr(D_se^{-2} H_lam Sigma) sign/value when se is heterogeneous and H_lam != diag."""
+    from fulcrum.calibration import correlated_sure_witness_batch
+    # 3-leaf graph (correlated_sure_witness_batch returns early for M <= 2)
+    se = np.array([[0.05, 1.50, 0.20]])
+    L = np.array([[1.0, -0.5, -0.5], [-0.5, 1.0, -0.5], [-0.5, -0.5, 1.0]])
+    ev, V = np.linalg.eigh(L)
+    # Build Psi (1, 3, 3) with strong negative correlation between leaf 0 (tiny se) and leaf 1 (huge se)
+    Sigma = np.array([
+        [0.05**2, -0.8 * 0.05 * 1.50, 0.0],
+        [-0.8 * 0.05 * 1.50, 1.50**2, 0.0],
+        [0.0, 0.0, 0.20**2],
+    ])
+    sv, u = np.linalg.eigh(Sigma)
+    Psi = (u * np.sqrt(np.maximum(sv, 0.0))).T[None, :, :]  # Psi^T @ Psi == Sigma
+    inv_se2 = 1.0 / (se * se)
+    Psi_u = np.einsum("bdm,mk->bdk", Psi, V)
+    Psi_w2u = np.einsum("bdm,mk->bdk", Psi * inv_se2[:, None, :], V)
+    cross_ev = np.sum(Psi_w2u * Psi_u, axis=1)
+    lam = 2.0
+    h_ev = 1.0 / (1.0 + lam * ev)
+    cov_tr_code = float((cross_ev @ h_ev)[0])
+    H_lam = np.linalg.inv(np.eye(3) + lam * L)
+    cov_tr_exact = float(np.trace(np.diag(inv_se2[0]) @ H_lam @ Sigma))
+    assert abs(cov_tr_code - cov_tr_exact) < 1e-10
+    assert cov_tr_exact < 0.0  # naive commuting tr(D^{-1} H D^{-1} Sigma) gives the wrong sign (> 0)!
+    # Ensure function runs cleanly and returns finite values
+    beta = np.array([[0.1, -0.5, 0.02]])
+    blam, bb, bse, bt = correlated_sure_witness_batch(beta, se, Psi, ev, V, tau_cap=4.0)
+    assert np.all(np.isfinite(blam)) and np.all(np.isfinite(bse)) and np.all(np.isfinite(bt))
+
+
+def test_stage2_cauchy_median_init_avoids_mean_trap():
+    """Verify weighted-median initialization avoids the -7.96 mean-init local minimum on 60% null majority."""
+    from fulcrum.gauge import _cauchy_mode_batch
+    beta = np.array([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0, 8.0, 8.0, 40.0]])
+    se = np.full_like(beta, 0.4)
+    w = np.ones(10, dtype=np.float64) / 10.0
+    c_hat = float(_cauchy_mode_batch(beta, se, w)[0])
+    assert abs(c_hat) < 0.1, f"Trapped in wrong Cauchy basin: c_hat={c_hat}"
+
+
+def test_stratum_anchored_stage1_two_tissue_closure():
+    """Verify stratum-anchored Stage-1 prevents structural-zero MAD blowup in a 2-tissue cohort."""
+    from fulcrum.gauge import stage1_cauchy_donor_offsets
+    # 5 Epi + 5 LP leaves, 20 donors (10 Epi, 10 LP); 1 Epi leaf expands 5x in case (true delta_s = -log(1.8))
+    D, M = 20, 10
+    C = np.zeros((D, M), dtype=np.float64)
+    strata = np.array([0 if d < 10 else 1 for d in range(D)], dtype=np.int32)
+    for d in range(D):
+        if d < 10:
+            p = np.array([1.0 if d >= 5 else 0.2, 0.2, 0.2, 0.2, 0.2] + [0.0] * 5)
+        else:
+            p = np.array([0.0] * 5 + [0.2] * 5)
+        p /= p.sum()
+        C[d] = 1000.0 * p
+    dc = C.sum(1)
+    lm = C.mean(0) / 1000.0
+    vt = np.ones(M) / M
+    off_s = stage1_cauchy_donor_offsets(C, dc, lm, vt, batch_strata=strata)
+    delta_s_epi = float(np.mean(off_s[5:10]) - np.mean(off_s[0:5]))
+    true_delta_s = -float(np.log(1.8))
+    assert abs(delta_s_epi - true_delta_s) < 0.05, f"Stage-1 Epi delta_s={delta_s_epi:.4f} vs true {true_delta_s:.4f}"
+
+
+def test_linear_contrast_preserves_exact_stratified_permutation():
+    """Verify pairwise contrast on categorical factor preserves exact stratified permutation under H0: B == C != A."""
+    from fulcrum.glmm import build_design_matrix
+    rows = [{"donor": f"D{d:02d}", "group": ["A", "B", "C"][d // 10], "batch": f"B{d % 2}"} for d in range(30)]
+    meta = pd.DataFrame(rows).set_index("donor")
+    meta["group"] = pd.Categorical(meta["group"], categories=["A", "B", "C"])
+    meta["batch"] = pd.Categorical(meta["batch"])
+    X, _, tcols, strata, tcat, _ = build_design_matrix(meta, "~ group + batch", "group[T.C] - group[T.B]")
+    assert tcat and strata is not None
+    # Group A donors must be isolated from {B, C} strata
+    strata_A = set(strata[:10].tolist())
+    strata_BC = set(strata[10:].tolist())
+    assert strata_A.isdisjoint(strata_BC)
+    # Within each batch, B and C must share a stratum
+    assert strata[10] == strata[20] and strata[11] == strata[21]
+
+    # Non-pairwise 3-level contrast must NOT isolate target groups into separate strata (would leak into WFR)
+    meta3 = pd.DataFrame({"group": pd.Categorical(["A"] * 6 + ["B"] * 6 + ["C"] * 6, categories=["A", "B", "C"])}, index=[f"D{d:02d}" for d in range(18)])
+    _, _, _, strata3, _, _ = build_design_matrix(meta3, "~ 0 + group", "0.5*group[A] + 0.5*group[B] - group[C]")
+    assert strata3 is None
+
+    # Interaction-term pairwise contrast (string and numeric vector) must also return batch_strata=None
+    rows_int = [{"donor": f"D{d:02d}", "group": ["A", "B", "C"][d // 8], "batch": f"b{(d // 4) % 2}"} for d in range(24)]
+    meta_int = pd.DataFrame(rows_int).set_index("donor")
+    meta_int["group"] = pd.Categorical(meta_int["group"], categories=["A", "B", "C"])
+    meta_int["batch"] = pd.Categorical(meta_int["batch"], categories=["b0", "b1"])
+    _, _, _, s_int_str, _, _ = build_design_matrix(meta_int, "~ group * batch", "group[T.B]:batch[T.b1] - group[T.C]:batch[T.b1]")
+    _, _, _, s_int_vec, _, _ = build_design_matrix(meta_int, "~ group * batch", [0, 0, 0, 0, 1, -1])
+    assert s_int_str is None and s_int_vec is None
+    # Cross-term contrast must also return batch_strata=None
+    _, _, _, s_cross, _, _ = build_design_matrix(meta_int, "~ group + batch", "group[T.B] - batch[T.b1]")
+    assert s_cross is None
+    # True-null 3-level contrast with random per-donor per-cluster embedding shift (norm 2.0) must stay calibrated
+    hits = 0
+    for s in range(15):
+        rg = np.random.default_rng(9100 + s)
+        cents = rg.normal(0, 1, (6, 12)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 10.0
+        Xe, dl = [], []
+        for d in range(18):
+            ass = rg.choice(6, 240)
+            shifts = rg.normal(0, 1, (6, 12)); shifts = shifts / np.linalg.norm(shifts, axis=1, keepdims=True) * 2.0
+            Xe.append((cents[ass] + shifts[ass] + rg.normal(0, 1, (240, 12))).astype(np.float32))
+            dl.append(np.full(240, f"D{d:02d}"))
+        r3 = fl.fit_arrays(np.vstack(Xe), np.concatenate(dl), meta3, design="~ 0 + group", contrast="0.5*group[A] + 0.5*group[B] - group[C]", align="auto", seed=s, device="cpu")
+        hits += int(r3.da_sig.any())
+    assert hits <= 3, f"3-level contrast null leaked into WFR: {hits}/15"
+
+
+def test_unbiased_sigma2_0_and_within_block_longitudinal_leverage():
+    """Verify max-outside-mean reduces pure-Poisson sigma2_0 bias and within-block lambda_max(H_gg) <= 1."""
+    from fulcrum.glmm import fit_null_only_batch
+    rg = np.random.default_rng(123)
+    D, M = 30, 200
+    C = rg.poisson(0.5, size=(D, M)).astype(np.float64)
+    off = np.zeros(D, dtype=np.float64)
+    X0 = np.ones((D, 1), dtype=np.float64)
+    nl = fit_null_only_batch(C, off, X0, 2)
+    # Pure Poisson (true sigma2_0 = 0): median sigma2_0 should be well below the old max-inside-mean ~0.91 bias
+    assert float(np.median(nl.sigma2_0)) < 0.15
+
+    # Structural-zero multi-tissue cohort (28 zero donors + 28 donors with true sigma2_0 = 2.0):
+    # W0^2-weighted MoM must recover ~2.0 instead of crushing sigma2_0 to 0.
+    C_sz = np.zeros((56, 100), dtype=np.float64)
+    for d in range(28, 56):
+        C_sz[d] = rg.poisson(np.clip(50.0 * np.exp(rg.normal(0, np.sqrt(2.0), 100)), 0.0, 1e6))
+    X0_sz = np.column_stack([np.ones(56), np.array([0.0] * 28 + [1.0] * 28)])
+    nl_sz = fit_null_only_batch(C_sz, np.zeros(56), X0_sz, 3)
+    assert 1.2 <= float(np.median(nl_sz.sigma2_0)) <= 2.8
+
+    # Within-block longitudinal design (~ treatment + timepoint, block_key="patient", 4 biopsies/patient)
+    n_cl, K, G = 4, 10, 40
+    cents = rg.normal(0, 1, (n_cl, K)); cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    Zl, Xl, sl, tl, tpl, pl = [], [], [], [], [], []
+    for p in range(8):
+        for tp in range(4):
+            tr = "drug" if tp >= 2 else "base"
+            ass = rg.choice(n_cl, 80)
+            Zl.append((cents[ass] + rg.normal(0, 1, (80, K))).astype(np.float32))
+            Xl.append(rg.normal(0, 0.5, (80, G)).astype(np.float32))
+            sl.append(np.full(80, f"P{p}_T{tp}"))
+            tl.append(np.full(80, tr))
+            tpl.append(np.full(80, f"half{tp % 2}"))
+            pl.append(np.full(80, f"P{p}"))
+    ad_l = ad.AnnData(
+        X=np.vstack(Xl),
+        obs=pd.DataFrame({
+            "sample": np.concatenate(sl),
+            "treatment": pd.Categorical(np.concatenate(tl), categories=["base", "drug"]),
+            "half": pd.Categorical(np.concatenate(tpl)),
+            "patient": pd.Categorical(np.concatenate(pl)),
+        }),
+    )
+    ad_l.obsm["X_pca"] = np.vstack(Zl)
+    r = fl.fit(ad_l, design="~ treatment + half", sample_key="sample", block_key="patient", contrast="treatment", test_intrinsic=True, seed=0, device="cpu")
+    assert np.all(np.isfinite(r.da_fdr)) and np.all(np.isfinite(r.state_fdr))
+
+
+def test_mundlak_preserves_unaligned_intrinsic_shift():
+    """Verify single-pass Mundlak within-donor GCV-ridge recovers >90% of unaligned intrinsic shift in independent Z."""
+    rg = np.random.default_rng(77)
+    D, K, G = 16, 10, 200
+    Xe, Xx, dl = [], [], []
+    sh_g = np.zeros(G); sh_g[:50] = 0.6
+    for d in range(D):
+        cond = 1 if d >= 8 else 0
+        z = rg.normal(0, 1, (200, K))
+        if cond:
+            z[:, 1] += 1.2
+        x = rg.normal(0, 0.5, (200, G)) + 0.1 * z[:, :1] * sh_g[None, :]
+        if cond:
+            x += sh_g[None, :]
+        Xe.append(z.astype(np.float32)); Xx.append(x.astype(np.float32)); dl.append(np.full(200, f"D{d:02d}"))
+    meta = pd.DataFrame({"condition": pd.Categorical(["ctrl"] * 8 + ["case"] * 8, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(D)])
+    r = fl.fit_arrays(np.vstack(Xe), np.concatenate(dl), meta, design="~ condition", contrast="condition", X_expr=np.vstack(Xx), test_intrinsic=True, align="none", seed=0, device="cpu")
+    assert float(r.intrinsic.gene_lfc[:50].mean()) > 0.54
+    assert float(r.state_sig.mean()) > 0.90
+
+
+def test_omnibus_stage2_multivariate_cauchy_and_nan_pool_filter():
+    """Verify q>=2 omnibus multivariate Cauchy gauge neutralizes closure and NaN null draws are excluded from p-values."""
+    from fulcrum.calibration import _empirical_pvals_pooled
+    obs = np.array([5.0])
+    null_clean = np.full((10, 2), 1.0)
+    null_with_nan = np.concatenate([null_clean, np.full((10, 2), np.nan)], axis=0)
+    p1 = _empirical_pvals_pooled(obs, null_clean)
+    p2 = _empirical_pvals_pooled(obs, null_with_nan)
+    assert np.allclose(p1, p2)
+    # +inf null draws (from logsf underflow) must be counted as >= obs, not dropped
+    null_with_inf = np.concatenate([null_clean, np.full((10, 2), np.inf)], axis=0)
+    p3 = _empirical_pvals_pooled(obs, null_with_inf)
+    assert float(p3[0]) > 0.45
+
+    from fulcrum.gauge import _multivariate_cauchy_mode_batch
+    B, M, q = 2, 10, 2
+    beta_v = np.zeros((B, M, q))
+    beta_v[:, :, 0] -= 1.2
+    beta_v[:, :, 1] += 0.8
+    beta_v[:, 0, :] += np.array([3.5, -2.0])  # 1 shifted outlier leaf
+    Info = np.broadcast_to(np.eye(q)[None, None, :, :] * 25.0, (B, M, q, q)).copy()
+    phi = np.ones((B, M))
+    w = np.ones(M) / M
+    c_q = _multivariate_cauchy_mode_batch(beta_v, Info, phi, w)
+    assert np.allclose(c_q[:, 0], 1.2, atol=0.1)
+    assert np.allclose(c_q[:, 1], -0.8, atol=0.1)

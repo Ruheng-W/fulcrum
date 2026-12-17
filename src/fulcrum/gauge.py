@@ -69,39 +69,88 @@ def _weighted_median(vals: np.ndarray, weights: np.ndarray) -> float:
     return float(v_s[min(idx, len(v_s) - 1)])
 
 
+def _nb2_deviance(c: np.ndarray, mu: np.ndarray, bio_cv2: float, phi_d: float) -> np.ndarray:
+    """Scaled NB2 deviance (reduces smoothly to quasi-Poisson deviance as bio_cv2 -> 0; diverges at c=0, mu>>0)."""
+    mu_s = np.maximum(mu, 1e-12)
+    c_s = np.maximum(c, 0.0)
+    term1 = np.where(c_s > 0.0, c_s * np.log(np.maximum(c_s, 1e-30) / mu_s), 0.0)
+    if bio_cv2 <= 1e-8:
+        dev = 2.0 * (term1 - (c_s - mu_s))
+    else:
+        k = 1.0 / bio_cv2
+        dev = 2.0 * (term1 - (c_s + k) * np.log((c_s + k) / (mu_s + k)))
+    return np.maximum(dev, 0.0) / max(phi_d, 1.0)
+
+
 def stage1_cauchy_donor_offsets(
     C_leaf: np.ndarray,
     donor_counts: np.ndarray,
     leaf_masses: np.ndarray,
     v_tilde: np.ndarray,
+    batch_strata: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Strictly label-blind Stage-1 v_tilde-weighted Poisson-Cauchy donor offsets log(N_d^eff)."""
+    """
+    Strictly label-blind, stratum-anchored Stage-1 v_tilde-weighted Cauchy donor offsets log(N_d^eff).
+    When batch_strata is provided, each donor is anchored against its own nuisance-stratum donor-balanced
+    leaf baseline restricted to stratum-active leaves, eliminating structural-zero inflation across tissues/species.
+    """
     D, M = C_leaf.shape
     N_d = donor_counts.astype(np.float64)
     if M <= 1:
         return np.log(np.maximum(N_d, 1.0))
 
-    w = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
+    w_base = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
+    P_dm = np.maximum(C_leaf, 0.0) / np.maximum(N_d[:, None], 1.0)
+
+    stratum_omega: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if batch_strata is not None:
+        for s_val in np.unique(batch_strata):
+            si = int(s_val)
+            d_in = np.where(batch_strata == s_val)[0]
+            if len(d_in) >= 2:
+                om_s = np.mean(P_dm[d_in], axis=0)
+                om_sum = float(np.sum(om_s))
+                if om_sum > 1e-12:
+                    om_s /= om_sum
+                    act_s = (om_s > 1e-12) & (w_base > 0.0)
+                    if np.any(act_s):
+                        w_s = w_base[act_s]
+                        w_s = w_s / max(float(np.sum(w_s)), 1e-12)
+                        stratum_omega[si] = (act_s, om_s[act_s], w_s)
+
+    act_glob = (leaf_masses > 1e-12) & (w_base > 0.0)
+    w_glob = w_base[act_glob] / max(float(np.sum(w_base[act_glob])), 1e-12) if np.any(act_glob) else w_base
+    om_glob = leaf_masses[act_glob] if np.any(act_glob) else leaf_masses
+
     s_hat = np.zeros(D, dtype=np.float64)
     for d in range(D):
-        c_d = C_leaf[d]
-        pos = (c_d > 0.5) & (leaf_masses > 1e-12) & (w > 0)
+        if batch_strata is not None and int(batch_strata[d]) in stratum_omega:
+            act_d, om_d, w_d = stratum_omega[int(batch_strata[d])]
+            c_d = C_leaf[d, act_d]
+        elif np.any(act_glob):
+            om_d, w_d = om_glob, w_glob
+            c_d = C_leaf[d, act_glob]
+        else:
+            om_d, w_d = leaf_masses, w_base
+            c_d = C_leaf[d]
+
+        pos = (c_d > 0.5) & (om_d > 1e-12) & (w_d > 0.0)
         if np.any(pos):
-            lr_init = np.log(c_d[pos] / (N_d[d] * leaf_masses[pos]))
-            s = _weighted_median(lr_init, w[pos])
+            lr_init = np.log(c_d[pos] / (N_d[d] * om_d[pos]))
+            s = _weighted_median(lr_init, w_d[pos])
         else:
             s = 0.0
         for _ in range(30):
-            mu = np.maximum(N_d[d] * leaf_masses * np.exp(np.clip(s, -6.0, 6.0)), 1e-8)
+            mu = np.maximum(N_d[d] * om_d * np.exp(np.clip(s, -6.0, 6.0)), 1e-8)
             r = c_d - mu
             r2_std = (r * r) / mu
-            phi_d = max(_weighted_median(r2_std, w) / 0.4549364, 1.0)
+            phi_d = max(_weighted_median(r2_std, w_d) / 0.4549364, 1.0)
             log_ratio_d = np.log((c_d + 0.5) / (mu + 0.5))
-            mad_d = _weighted_median(np.abs(log_ratio_d), w) * 1.4826
+            mad_d = _weighted_median(np.abs(log_ratio_d), w_d) * 1.4826
             bio_cv2 = mad_d * mad_d
             var_d = phi_d * mu + bio_cv2 * (mu * mu)
-            z2 = (r * r) / np.maximum(var_d, 1e-8)
-            wt = w / (1.0 + z2)
+            z2 = _nb2_deviance(c_d, mu, bio_cv2, phi_d)
+            wt = w_d / (1.0 + z2)
             grad = float(np.sum(wt * (r * mu / np.maximum(var_d, 1e-8))))
             hess = float(np.sum(wt * (mu * mu / np.maximum(var_d, 1e-8))))
             step = float(np.clip(grad / max(hess, 1e-12), -1.0, 1.0))
@@ -109,21 +158,78 @@ def stage1_cauchy_donor_offsets(
             if abs(step) < 1e-7:
                 break
         s_hat[d] = s
-    s_hat -= float(np.median(s_hat))
+
+    if batch_strata is not None and len(stratum_omega) > 0:
+        for s_val in np.unique(batch_strata):
+            d_in = np.where(batch_strata == s_val)[0]
+            if len(d_in) >= 2:
+                s_hat[d_in] -= float(np.median(s_hat[d_in]))
+    else:
+        s_hat -= float(np.median(s_hat))
     return np.log(np.maximum(N_d, 1.0)) + s_hat
 
 
 def _cauchy_mode_batch(beta: np.ndarray, se: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """Vectorized v_tilde-weighted Cauchy MLE for Stage-2 compositional shift across (B, M)."""
+    """Vectorized v_tilde-weighted Cauchy MLE for Stage-2 compositional shift across (B, M) with weighted-median init."""
+    B, M = beta.shape
     se2 = se * se
     se_med = np.median(se, axis=1, keepdims=True)
     scale2 = np.maximum(se2, 0.25 * se_med * se_med)
-    c = -np.sum(beta * w[None, :], axis=1)
+
+    # Vectorized weighted median initialization per row (immune to non-convex mean-init local minima!)
+    order = np.argsort(beta, axis=1)
+    b_s = np.take_along_axis(beta, order, axis=1)
+    w_s = w[order]
+    cw = np.cumsum(w_s, axis=1)
+    half = 0.5 * cw[:, -1:]
+    med_idx = np.clip(np.sum(cw < half, axis=1), 0, M - 1)
+    c = -b_s[np.arange(B), med_idx]  # (B,)
+
     for _ in range(25):
         x = beta + c[:, None]
         wt = w[None, :] / (scale2 + x * x)
         c_new = -np.sum(wt * beta, axis=1) / np.maximum(np.sum(wt, axis=1), 1e-30)
         if float(np.max(np.abs(c_new - c))) < 1e-7:
+            c = c_new
+            break
+        c = c_new
+    return c
+
+
+def _multivariate_cauchy_mode_batch(
+    beta_vec: np.ndarray,   # (B, M, q)
+    Info_mat: np.ndarray,   # (B, M, q, q)
+    phi_post: np.ndarray,   # (B, M)
+    w: np.ndarray,          # (M,)
+) -> np.ndarray:
+    """Vectorized q-dimensional multivariate Cauchy MLE for omnibus Stage-2 compositional gauge (B, q)."""
+    B, M, q = beta_vec.shape
+    if M <= 1:
+        return np.zeros((B, q), dtype=np.float64)
+    w_n = w / max(float(np.sum(w)), 1e-12)
+    Sigma_inv = Info_mat / np.maximum(phi_post, 1e-8)[:, :, None, None]  # (B, M, q, q)
+
+    # Coordinatewise weighted median initialization
+    c = np.empty((B, q), dtype=np.float64)
+    for j in range(q):
+        bj = beta_vec[:, :, j]
+        order = np.argsort(bj, axis=1)
+        b_s = np.take_along_axis(bj, order, axis=1)
+        cw = np.cumsum(w_n[order], axis=1)
+        med_idx = np.clip(np.sum(cw < 0.5 * cw[:, -1:], axis=1), 0, M - 1)
+        c[:, j] = -b_s[np.arange(B), med_idx]
+
+    eye_q = np.eye(q, dtype=np.float64)[None, :, :]
+    for _ in range(20):
+        x = beta_vec + c[:, None, :]
+        d2 = np.maximum(np.einsum("bmj,bmjk,bmk->bm", x, Sigma_inv, x, optimize=True), 0.0)
+        eta = (float(q) + 1.0) / (1.0 + d2)
+        wt = w_n[None, :] * eta
+        H = np.einsum("bm,bmjk->bjk", wt, Sigma_inv, optimize=True)
+        tr_h = np.maximum(np.trace(H, axis1=1, axis2=2) / float(q), 1e-12)
+        rhs = -np.einsum("bm,bmjk,bmk->bj", wt, Sigma_inv, beta_vec, optimize=True)
+        c_new = np.linalg.solve(H + (1e-8 * tr_h)[:, None, None] * eye_q, rhs[:, :, None])[:, :, 0]
+        if float(np.max(np.abs(c_new - c))) < 1e-6:
             c = c_new
             break
         c = c_new

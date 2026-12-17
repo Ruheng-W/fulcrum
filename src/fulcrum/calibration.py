@@ -4,7 +4,7 @@ import math
 import numpy as np
 from scipy.stats import t as student_t, f as f_dist
 from .glmm import NullOnlyFit, laplace_score_newton, smyth_eb_shrink
-from .gauge import stage2_asymmetric_eb_gauge_batch
+from .gauge import stage2_asymmetric_eb_gauge_batch, _cauchy_mode_batch, _multivariate_cauchy_mode_batch
 
 
 def _encode_target_rows(x_target: np.ndarray) -> np.ndarray:
@@ -179,7 +179,8 @@ def _empirical_pvals_pooled(obs_vals: np.ndarray, null_mat: np.ndarray) -> np.nd
       p_m = (1 + #{T_null >= T_obs - 1e-12}) / (1 + B * M)
     Strictly alpha-independent and monotone.
     """
-    pool = np.sort(np.asarray(null_mat, dtype=np.float64).ravel())
+    raw_pool = np.asarray(null_mat, dtype=np.float64).ravel()
+    pool = np.sort(raw_pool[~np.isnan(raw_pool)])
     n_pool = len(pool)
     if n_pool == 0:
         return np.ones_like(obs_vals, dtype=np.float64)
@@ -218,36 +219,37 @@ def correlated_sure_witness_batch(
     beta_u = beta_mat @ eigvecs_L
     inv_se2 = 1.0 / np.maximum(se_mat * se_mat, 1e-12)
     Psi_u = np.einsum("bdm,mk->bdk", Psi_mat, eigvecs_L, optimize=True)
-    Psi_z = Psi_mat / np.maximum(se_mat[:, None, :], 1e-12)
-    Psi_zu = np.einsum("bdm,mk->bdk", Psi_z, eigvecs_L, optimize=True)
-
-    # Exact unsmoothed sandwich variance per leaf (used strictly as ratio denominator!)
-    var_raw = np.maximum(np.sum(Psi_mat * Psi_mat, axis=1), 1e-12)
+    # Exact non-commuting trace tr(D_se^{-2} H_lam Sigma) = sum_k h_k * sum_d (Psi D_se^{-2} V)_{dk} (Psi V)_{dk}
+    Psi_w2u = np.einsum("bdm,mk->bdk", Psi_mat * inv_se2[:, None, :], eigvecs_L, optimize=True)
+    cross_ev = np.sum(Psi_w2u * Psi_u, axis=1)  # (B, M)
 
     best_sure = np.full(B, np.inf, dtype=np.float64)
     best_lam = np.zeros(B, dtype=np.float64)
     best_beta = beta_mat.copy()
-    best_se = se_mat.copy()
 
     for lam in lam_grid:
         h_ev = 1.0 / (1.0 + lam * eigvals_L)
         b_s = (beta_u * h_ev[None, :]) @ eigvecs_L.T
         diff = b_s - beta_mat
         rss = np.sum((diff * diff) * inv_se2, axis=1)
-        cov_tr = np.sum((Psi_zu * Psi_zu) * h_ev[None, None, :], axis=(1, 2))
+        cov_tr = cross_ev @ h_ev
         sure = rss + 2.0 * cov_tr
         imp = sure < best_sure
         if np.any(imp):
             best_sure[imp] = sure[imp]
             best_lam[imp] = lam
             best_beta[imp] = b_s[imp]
-            if lam == 0.0:
-                best_se[imp] = se_mat[imp]
-            else:
-                Psi_s = np.einsum("bdk,mk->bdm", Psi_u[imp] * h_ev[None, None, :], eigvecs_L, optimize=True)
-                var_s = np.sum(Psi_s * Psi_s, axis=1)
-                ratio = np.sqrt(np.maximum(var_s, 1e-12) / var_raw[imp])
-                best_se[imp] = se_mat[imp] * ratio
+
+    # Hoist Psi_s O(B D M^2) projection out of the lam loop (evaluate once per draw at its final best_lam)
+    best_se = se_mat.copy()
+    nz_lam = best_lam > 0.0
+    if np.any(nz_lam):
+        var_raw = np.maximum(np.sum(Psi_mat[nz_lam] * Psi_mat[nz_lam], axis=1), 1e-12)
+        h_best = 1.0 / (1.0 + best_lam[nz_lam, None] * eigvals_L[None, :])  # (Bn, M)
+        Psi_s = np.einsum("bdk,mk->bdm", Psi_u[nz_lam] * h_best[:, None, :], eigvecs_L, optimize=True)
+        var_s = np.sum(Psi_s * Psi_s, axis=1)
+        ratio = np.sqrt(np.maximum(var_s, 1e-12) / var_raw)
+        best_se[nz_lam] = se_mat[nz_lam] * ratio
 
     t_sure = np.abs(best_beta / np.maximum(best_se, 1e-12))
     return best_lam, best_beta, best_se, t_sure
@@ -281,8 +283,8 @@ def _block_contrast_leverage_1dof(
     for bi in range(Bb):
         for m0 in range(0, M, m_step):
             m1 = min(m0 + m_step, M)
-            A_sub = np.einsum("gd,dm,dr->gmr", G_mat, Wx[bi, :, m0:m1], X0, optimize=True)
-            QA = np.einsum("mrs,gms->gmr", X0W0X0_inv[m0:m1], A_sub, optimize=True)
+            A_sub = np.tensordot(G_mat, Wx[bi, :, m0:m1, None] * X0[:, None, :], axes=(1, 0))
+            QA = np.matmul(X0W0X0_inv[m0:m1][None], A_sub[..., None])[..., 0]
             h0_num[bi, :, m0:m1] = np.maximum(np.sum(A_sub * QA, axis=2), 0.0)
     h0_num /= info[:, None, :]
     return np.clip(np.where(w_blk > 1e-12, h0_num / np.maximum(w_blk, 1e-12) + w_blk, 0.0), 0.0, 0.90)
@@ -314,13 +316,14 @@ def _block_contrast_leverage_omnibus(
     for bi in range(Bb):
         for m0 in range(0, M, m_step):
             m1 = min(m0 + m_step, M)
-            A_sub = np.einsum("gd,djm,dr->gmrj", G_mat, WXp[bi, :, :, m0:m1], X0, optimize=True)
-            QA = np.einsum("mrs,gmsj->gmrj", X0W0X0_inv[m0:m1], A_sub, optimize=True)
-            B_mat = np.einsum("gmrj,gmrk->gmjk", A_sub, QA, optimize=True)
-            t0 = np.maximum(np.einsum("mjk,gmjk->gm", Info_inv[bi, m0:m1], B_mat, optimize=True), 0.0)
-            S_sub = np.einsum("gd,djm,dkm->gmjk", G_mat, WXp[bi, :, :, m0:m1], Xp_orth[bi, :, :, m0:m1], optimize=True)
-            IS = np.einsum("mij,gmjk->gmik", Info_inv[bi, m0:m1], S_sub, optimize=True)
-            tp = np.maximum(np.einsum("gmik,gmki->gm", IS, IS, optimize=True), 0.0)
+            T_sub = np.einsum("djm,dr->dmrj", WXp[bi, :, :, m0:m1], X0)
+            A_sub = np.tensordot(G_mat, T_sub, axes=(1, 0))
+            QA = np.matmul(X0W0X0_inv[m0:m1][None], A_sub)
+            B_mat = np.matmul(np.swapaxes(A_sub, 2, 3), QA)
+            t0 = np.maximum(np.einsum("mjk,gmjk->gm", Info_inv[bi, m0:m1], B_mat), 0.0)
+            S_sub = np.tensordot(G_mat, np.einsum("djm,dkm->dmjk", WXp[bi, :, :, m0:m1], Xp_orth[bi, :, :, m0:m1]), axes=(1, 0))
+            IS = np.matmul(Info_inv[bi, m0:m1][None], S_sub)
+            tp = np.maximum(np.einsum("gmik,gmki->gm", IS, IS), 0.0)
             h_num[bi, :, m0:m1] = t0 + tp
     return np.clip(np.where(qw_g > 1e-12, h_num / np.maximum(qw_g, 1e-12), 0.0), 0.0, 0.90)
 
@@ -416,7 +419,6 @@ def run_exchangeable_da_inference(
             a_hc = (u_blk * u_blk) * inv_1mh_g / info[:, None, :]
             df_cap = max(float(n_units - 2), 1.0)
             df_des = np.clip((np.sum(w_blk, axis=1) ** 2) / np.maximum(np.sum(w_blk * w_blk, axis=1), 1e-12) - 1.0, 1.0, df_cap)
-            df_ws = np.clip((np.sum(a_hc, axis=1) ** 2) / np.maximum(np.sum(a_hc * a_hc, axis=1), 1e-24) - 1.0, 1.0, df_cap)
             Psi = (u_blk * np.sqrt(inv_1mh_g)) / info[:, None, :]
         else:
             h_full = np.clip(h0_mat[None, :, :] + (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], 0.0, 0.90)
@@ -424,7 +426,6 @@ def run_exchangeable_da_inference(
             a_hc = (x_orth * x_orth) * (r_full * r_full) * inv_1mh / info[:, None, :]
             w_hc = (W0[None, :, :] * x_orth * x_orth) / info[:, None, :]
             df_des = np.clip((np.sum(w_hc, axis=1) ** 2) / np.maximum(np.sum(w_hc * w_hc, axis=1), 1e-12) - 1.0, 1.0, df_full)
-            df_ws = np.clip((np.sum(a_hc, axis=1) ** 2) / np.maximum(np.sum(a_hc * a_hc, axis=1), 1e-24) - 1.0, 1.0, df_full)
             Psi = (x_orth * r_full * np.sqrt(inv_1mh)) / info[:, None, :]
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
@@ -433,7 +434,7 @@ def run_exchangeable_da_inference(
         for bi in range(phi_hc_raw.shape[0]):
             sp_hc, d0_b, _, _ = smyth_eb_shrink(phi_hc_raw[bi], df_des[bi])
             phi_post[bi] = np.maximum(sp_hc, phi_min)
-            df_tot[bi] = np.minimum(d0_b, 1e4) + df_ws[bi]
+            df_tot[bi] = np.minimum(d0_b, 1e4) + df_des[bi]
 
         se = np.sqrt(phi_post / info)
         Psi -= np.mean(Psi, axis=1, keepdims=True)
@@ -457,9 +458,6 @@ def run_exchangeable_da_inference(
         # Score vector s_bm = sum_d x_orth_bdjm * sr_bdm -> (Bb, M, q)
         sc_vec = np.einsum("bdjm,bdm->bmj", Xp_orth, sr_blk, optimize=True)
         beta_vec = np.einsum("bmjk,bmk->bmj", Info_inv, sc_vec, optimize=True)  # (Bb, M, q)
-        # Quadratic score form Q = s^T I^{-1} s (Bb, M)
-        Q_form = np.maximum(np.einsum("bmj,bmj->bm", sc_vec, beta_vec, optimize=True), 0.0)
-
         # Full-model residual r_full & quadratic contrast leverage h_p
         r_full = r0_blk - W0[None, :, :] * np.einsum("bdjm,bmj->bdm", Xp_orth, beta_vec, optimize=True)
         Ix = np.einsum("bmjk,bdkm->bdjm", Info_inv, Xp_orth, optimize=True)
@@ -475,7 +473,6 @@ def run_exchangeable_da_inference(
             a_hc = np.maximum(np.einsum("bgjm,bgjm->bgm", u_g, Iu_g, optimize=True), 0.0) / (float(q) * (1.0 - h_g))
             df_cap = max(float(n_units - q - 1), 1.0)
             df_des = np.clip((np.sum(w_g, axis=1) ** 2) / np.maximum(np.sum(w_g * w_g, axis=1), 1e-12) - float(q), 1.0, df_cap)
-            df_ws = np.clip((np.sum(a_hc, axis=1) ** 2) / np.maximum(np.sum(a_hc * a_hc, axis=1), 1e-24) - float(q), 1.0, df_cap)
         else:
             h_full = np.clip(h0_mat[None, :, :] + h_p, 0.0, 0.90)
             inv_1mh = 1.0 / (1.0 - h_full)
@@ -483,7 +480,6 @@ def run_exchangeable_da_inference(
             a_hc = np.maximum(np.einsum("bdjm,bdjm->bdm", u_raw, Iu, optimize=True), 0.0) * inv_1mh / float(q)
             w_hc = h_p / float(q)
             df_des = np.clip((np.sum(w_hc, axis=1) ** 2) / np.maximum(np.sum(w_hc * w_hc, axis=1), 1e-12) - float(q), 1.0, df_full)
-            df_ws = np.clip((np.sum(a_hc, axis=1) ** 2) / np.maximum(np.sum(a_hc * a_hc, axis=1), 1e-24) - float(q), 1.0, df_full)
 
         phi_hc_raw = np.maximum(np.sum(a_hc, axis=1), 1e-4)
         phi_post = np.empty_like(phi_hc_raw)
@@ -491,9 +487,12 @@ def run_exchangeable_da_inference(
         for bi in range(Bb):
             sp_hc, d0_b, _, _ = smyth_eb_shrink(phi_hc_raw[bi], df_des[bi])
             phi_post[bi] = np.maximum(sp_hc, phi_min)
-            df_tot[bi] = np.minimum(d0_b, 1e4) + df_ws[bi]
+            df_tot[bi] = np.minimum(d0_b, 1e4) + df_des[bi]
 
-        F_omni = Q_form / (float(q) * phi_post)
+        c_q = _multivariate_cauchy_mode_batch(beta_vec, Info_mat, phi_post, v_tilde)
+        beta_adj = beta_vec + c_q[:, None, :]
+        Q_adj = np.maximum(np.einsum("bmj,bmjk,bmk->bm", beta_adj, Info_mat, beta_adj, optimize=True), 0.0)
+        F_omni = Q_adj / (float(q) * phi_post)
         return -f_dist.logsf(F_omni, float(q), df_tot)
 
     # Decide exact permutation vs cluster/sample wild-residual bootstrap
@@ -519,6 +518,9 @@ def run_exchangeable_da_inference(
         m_pos = phi_g
         # Pre-generate (B_eff, n_units) Mammen multipliers (1 multiplier per biological block -> wild-cluster bootstrap!)
         xi_units = np.where(rng.random((B_eff, n_units)) < p_neg, m_neg, m_pos)
+        u_neg = np.clip(m_neg * null_leaf.u_resid, -4.0, 4.0)
+        u_pos = np.clip(m_pos * null_leaf.u_resid, -4.0, 4.0)
+        log_mgf_u = np.log(p_neg * np.exp(u_neg) + (1.0 - p_neg) * np.exp(u_pos))
 
     # Memory-bounded block size over B_eff draws (~64 MB working buffer per block!)
     bytes_per_draw = max(D * M * 8, 1)
@@ -526,6 +528,7 @@ def run_exchangeable_da_inference(
 
     if q == 1:
         xp_obs = Xp_obs[:, 0]
+        w_g_norm = v_tilde / max(float(np.sum(v_tilde)), 1e-12)
         # 1. Observed draw
         b_obs, se_obs, Psi_obs, df_obs = _eval_1dof_block(xp_obs[None, :], r0_obs[None, :, :], sr_obs[None, :, :])
         c_obs, pi0_obs, eb_obs = stage2_asymmetric_eb_gauge_batch(b_obs, se_obs, null_leaf.df_total, v_tilde)
@@ -549,7 +552,7 @@ def run_exchangeable_da_inference(
                 xi_b = xi_units[s0:s1][:, blk_inv]  # (nb, D)
                 eta_b = np.log(np.maximum(null_leaf.mu0, 1e-8))[None, :, :] + np.clip(
                     xi_b[:, :, None] * null_leaf.u_resid[None, :, :], -4.0, 4.0
-                )
+                ) - log_mgf_u[None, :, :]
                 lam_b = np.clip(np.exp(eta_b) / np.maximum(kappa_leaf[None, :, :], 1e-4), 0.0, 1e9)
                 C_b = rng.poisson(lam_b).astype(np.float64) * kappa_leaf[None, :, :]
                 sr_b = laplace_score_newton(C_b, null_leaf.mu0[None, :, :], kappa_leaf[None, :, :], null_leaf.sigma2_0[None, None, :])
@@ -559,7 +562,7 @@ def run_exchangeable_da_inference(
                 x_b = np.broadcast_to(xp_obs[None, :], (nb, D))
 
             b_b, se_b, Psi_b, df_b = _eval_1dof_block(x_b, r0_b, sr_b)
-            c_b, _, _ = stage2_asymmetric_eb_gauge_batch(b_b, se_b, null_leaf.df_total, v_tilde)
+            c_b = _cauchy_mode_batch(b_b, np.maximum(se_b, 1e-8), w_g_norm) if M > 1 else np.zeros(nb, dtype=np.float64)
             b_adj_b = b_b + c_b[:, None]
             t_leaf_b = np.abs(b_adj_b / np.maximum(se_b, 1e-12))
             _, _, _, t_sure_b = correlated_sure_witness_batch(
@@ -589,7 +592,7 @@ def run_exchangeable_da_inference(
                 xi_b = xi_units[s0:s1][:, blk_inv]
                 eta_b = np.log(np.maximum(null_leaf.mu0, 1e-8))[None, :, :] + np.clip(
                     xi_b[:, :, None] * null_leaf.u_resid[None, :, :], -4.0, 4.0
-                )
+                ) - log_mgf_u[None, :, :]
                 lam_b = np.clip(np.exp(eta_b) / np.maximum(kappa_leaf[None, :, :], 1e-4), 0.0, 1e9)
                 C_b = rng.poisson(lam_b).astype(np.float64) * kappa_leaf[None, :, :]
                 sr_b = laplace_score_newton(C_b, null_leaf.mu0[None, :, :], kappa_leaf[None, :, :], null_leaf.sigma2_0[None, None, :])

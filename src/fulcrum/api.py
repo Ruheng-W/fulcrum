@@ -167,7 +167,7 @@ def fit_arrays(
         )
 
     # 3. Stage-1 Cauchy compositional donor offsets & contrast-blind null GLMM
-    log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde)
+    log_off = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, v_tilde, batch_strata=batch_strata)
     null_leaf = fit_null_only_batch(qm.C_leaf, log_off, X0, X.shape[1], kappa=qm.kappa_leaf)
     da_res = run_exchangeable_da_inference(
         null_leaf,
