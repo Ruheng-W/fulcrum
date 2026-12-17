@@ -970,3 +970,336 @@ def test_nested_blocks_string_id_align_auto_and_gene_calibration():
     assert da_hits <= 2, f"String block_key align='auto' DA null anti-conservative: {da_hits}/{n_seeds}"
     assert st_hits <= 2, f"String block_key align='auto' state null anti-conservative: {st_hits}/{n_seeds}"
     assert gene_hits <= 2, f"String block_key gene_table() null anti-conservative: {gene_hits}/{n_seeds}"
+
+
+def test_block_contrast_leverage_algebra_and_unbiasedness():
+    """Verify contrast-space Rayleigh-quotient block leverage helpers match dense H_full and are HC2-unbiased."""
+    from fulcrum.calibration import _block_contrast_leverage_1dof, _block_contrast_leverage_omnibus
+    from fulcrum.intrinsic import _block_contrast_leverage_ortho
+
+    rg = np.random.default_rng(8099)
+    for mode in ("between_const", "between_within_nuis", "within_paired", "within_3tp_omni", "mixed_singleton"):
+        if mode == "between_const":
+            blk_inv = np.repeat(np.arange(10), 3)
+            D = len(blk_inv)
+            X0 = np.column_stack([np.ones(D), np.repeat(rg.normal(0, 1, 10), 3)])
+            Xp = np.repeat((np.arange(10) >= 5).astype(float), 3)[:, None]
+        elif mode == "between_within_nuis":
+            blk_inv = np.repeat(np.arange(10), 3)
+            D = len(blk_inv)
+            X0 = np.column_stack([np.ones(D), rg.normal(0, 1, D)])
+            Xp = np.repeat((np.arange(10) >= 5).astype(float), 3)[:, None]
+        elif mode == "within_paired":
+            blk_inv = np.repeat(np.arange(8), 2)
+            D = len(blk_inv)
+            X0 = np.eye(8)[blk_inv]
+            Xp = np.tile([0.0, 1.0], 8)[:, None]
+        elif mode == "within_3tp_omni":
+            blk_inv = np.repeat(np.arange(8), 3)
+            D = len(blk_inv)
+            X0 = np.eye(8)[blk_inv]
+            Xp = np.column_stack([np.tile([0.0, 1.0, 0.0], 8), np.tile([0.0, 0.0, 1.0], 8)])
+        else:
+            # 6 paired blocks + 4 singleton blocks
+            blk_inv = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9])
+            D = len(blk_inv)
+            X0 = np.column_stack([np.ones(D), rg.normal(0, 1, D)])
+            Xp = np.array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1], dtype=float)[:, None]
+
+        n_blks = int(blk_inv.max()) + 1
+        G_mat = np.zeros((n_blks, D), dtype=np.float64)
+        G_mat[blk_inv, np.arange(D)] = 1.0
+        W = rg.uniform(0.5, 2.5, D)
+        sw = np.sqrt(W)
+        X0w = X0 * sw[:, None]
+        Q0, _ = np.linalg.qr(X0w)
+        Xpw = Xp * sw[:, None]
+        Xp_orth_w = Xpw - Q0 @ (Q0.T @ Xpw)
+        U, _, _ = np.linalg.svd(Xp_orth_w, full_matrices=False)
+        q = Xp.shape[1]
+        U = U[:, :q]
+        H_full = Q0 @ Q0.T + U @ U.T
+
+        # 1. Verify _block_contrast_leverage_ortho against dense H_full Rayleigh quotient
+        for j in range(q):
+            act, W_a, h_a = _block_contrast_leverage_ortho(G_mat, Q0, U, j_col=j)
+            W_full = G_mat * U[:, j][None, :]
+            h_exp = np.array([float(W_full[g] @ H_full @ W_full[g]) / float(np.dot(W_full[g], W_full[g])) for g in np.where(act)[0]])
+            assert np.allclose(h_a, h_exp, atol=1e-12)
+            if mode == "between_const":
+                assert np.allclose(h_a, (G_mat @ np.diag(H_full))[act], atol=1e-12)
+
+        # 2. Verify DA 1-DoF and omnibus helpers against dense H_full
+        XtWX0_inv = np.linalg.inv((X0.T * W) @ X0)[None, :, :]
+        W0_m = W[:, None]
+        if q == 1:
+            x_orth = (Xp_orth_w[:, 0] / sw)[None, :, None]
+            info = np.sum(W0_m[None, :, :] * x_orth * x_orth, axis=1)
+            w_blk = np.einsum("gd,bdm->bgm", G_mat, (W0_m[None, :, :] * x_orth * x_orth) / info[:, None, :])
+            h_da = _block_contrast_leverage_1dof(G_mat, W0_m, x_orth, X0, XtWX0_inv, info, w_blk)[0, :, 0]
+            _, _, h_or = _block_contrast_leverage_ortho(G_mat, Q0, U, j_col=0)
+            assert np.allclose(h_da, np.minimum(h_or, 0.90), atol=1e-12)
+        else:
+            Xp_o = (Xp_orth_w / sw[:, None])[None, :, :, None]
+            Info_m = np.einsum("dm,bdjm,bdkm->bmjk", W0_m, Xp_o, Xp_o)
+            Info_inv = np.linalg.inv(Info_m)
+            Ix = np.einsum("bmjk,bdkm->bdjm", Info_inv, Xp_o)
+            h_p = W0_m[None, :, :] * np.einsum("bdjm,bdjm->bdm", Xp_o, Ix)
+            w_g = np.einsum("gd,bdm->bgm", G_mat, h_p / float(q))
+            h_omni = _block_contrast_leverage_omnibus(G_mat, W0_m, Xp_o, X0, XtWX0_inv, Info_inv, w_g)[0, :, 0]
+            # Trace-averaged Rayleigh quotient across orthonormal U columns
+            h_tr = np.zeros(n_blks)
+            for g in range(n_blks):
+                Vg = (G_mat[g][:, None] * U)
+                h_tr[g] = float(np.trace(Vg.T @ H_full @ Vg) / np.trace(Vg.T @ Vg))
+            assert np.allclose(h_omni, np.minimum(h_tr, 0.90), atol=1e-12)
+
+    # 3. Monte Carlo unbiasedness check on paired design: E[sum_g (u_g^T e)^2 / (1 - h_g)] == 1.0 under eps ~ N(0, I)
+    blk_inv = np.repeat(np.arange(8), 2)
+    D = 16
+    G_mat = np.zeros((8, D)); G_mat[blk_inv, np.arange(D)] = 1.0
+    sw = np.sqrt(rg.uniform(0.6, 2.2, D))
+    Q0, _ = np.linalg.qr(np.eye(8)[blk_inv] * sw[:, None])
+    xp_w = np.tile([0.0, 1.0], 8) * sw
+    u = xp_w - Q0 @ (Q0.T @ xp_w)
+    u /= np.linalg.norm(u)
+    M_proj = np.eye(D) - Q0 @ Q0.T - np.outer(u, u)
+    _, W_a, h_a = _block_contrast_leverage_ortho(G_mat, Q0, u[:, None], j_col=0)
+    eps = rg.normal(0.0, 1.0, size=(D, 4000))
+    e = M_proj @ eps
+    s_g = W_a @ e  # (8, 4000)
+    hc2_est = np.sum((s_g * s_g) / (1.0 - h_a)[:, None], axis=0)
+    assert abs(float(np.mean(hc2_est)) - 1.0) < 0.04
+
+
+def test_within_block_paired_and_longitudinal_block_key_leverage_and_genes():
+    """Verify block_key on paired/longitudinal designs with block fixed effects preserves HC2 leverage, gene attribution, and invariance."""
+    rng = np.random.default_rng(8101)
+    n_pairs, n_cl, K, G = 8, 5, 12, 80
+    cents = rng.normal(0, 1, (n_cl, K))
+    cents = cents / np.linalg.norm(cents, axis=1, keepdims=True) * 8.0
+    gbase = rng.normal(0, 0.3, (n_cl, G))
+    shift_g = np.zeros(G)
+    shift_g[:20] = 1.8
+
+    # 1. Paired 1-DoF design (~ condition + patient) with block_key="patient" (align="none" and align="auto")
+    Zl, Xl, sl, cl, pl, ctl = [], [], [], [], [], []
+    for p in range(n_pairs):
+        peff = rng.normal(0, 0.3, n_cl)
+        for cond in (0, 1):
+            prob = np.exp(peff + rng.normal(0, 0.12, n_cl))
+            prob[0] *= 3.0 if cond else 1.0
+            prob /= prob.sum()
+            ass = rng.choice(n_cl, 400, p=prob)
+            Zl.append((cents[ass] + rng.normal(0, 1.0, (400, K))).astype(np.float32))
+            ex = gbase[ass] + rng.normal(0, 0.25, (1, G)) + rng.normal(0, 0.4, (400, G))
+            if cond == 1:
+                ex[ass == 1] += shift_g[None, :]
+            Xl.append(ex.astype(np.float32))
+            sl.append(np.full(400, f"P{p}_{cond}"))
+            cl.append(np.full(400, "case" if cond else "ctrl"))
+            pl.append(np.full(400, f"P{p}"))
+            ctl.append(ass)
+    a_pair = ad.AnnData(
+        X=np.vstack(Xl),
+        obs=pd.DataFrame({
+            "sample": np.concatenate(sl),
+            "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+            "patient": pd.Categorical(np.concatenate(pl)),
+            "ct": np.concatenate(ctl),
+        }),
+    )
+    a_pair.obsm["X_pca"] = np.vstack(Zl)
+    a_pair.var_names = [f"G{i}" for i in range(G)]
+    ct0 = (a_pair.obs["ct"] == 0).to_numpy()
+    ct1 = (a_pair.obs["ct"] == 1).to_numpy()
+
+    r_no = fl.fit(a_pair, design="~ condition + patient", sample_key="sample", contrast="condition", test_intrinsic=True, align="none", seed=0, device="cpu", copy=True)
+    r_bk = fl.fit(a_pair, design="~ condition + patient", sample_key="sample", block_key="patient", contrast="condition", test_intrinsic=True, align="none", seed=0, device="cpu", copy=True)
+    r_bk_auto = fl.fit(a_pair, design="~ condition + patient", sample_key="sample", block_key="patient", contrast="condition", test_intrinsic=True, align="auto", seed=0, device="cpu", copy=True)
+
+    for res_check in (r_bk, r_bk_auto):
+        assert res_check.da_sig[ct0].mean() >= 0.90
+        assert res_check.state_sig[ct1].mean() >= 0.90
+        sig_genes = set(a_pair.var_names[res_check.intrinsic.gene_fdr <= 0.05])
+        true_genes = {f"G{i}" for i in range(20)}
+        assert len(sig_genes & true_genes) >= 15, f"Paired block_key missed true DE genes: {len(sig_genes & true_genes)}/20"
+        assert len(sig_genes - true_genes) <= 2
+
+    # DA median SE and state median F-stat must match paired unblocked values closely (no 3x SE / 8.75x F distortion)
+    se_ratio = float(r_bk.leaf_table["se_log2"].median() / max(r_no.leaf_table["se_log2"].median(), 1e-12))
+    assert 0.75 <= se_ratio <= 1.35, f"Paired block_key DA SE distorted: ratio={se_ratio:.3f}"
+    f_ratio = float(r_bk.leaf_table["state_f_stat"].median() / max(r_no.leaf_table["state_f_stat"].median(), 1e-12))
+    assert 0.80 <= f_ratio <= 1.25, f"Paired block_key state F distorted: ratio={f_ratio:.3f}"
+
+    # Block relabelling invariance (deterministic observed statistics must match under block ID renaming)
+    a_relab = a_pair.copy()
+    remap = {f"P{p}": f"BLK_{7 - p:02d}" for p in range(n_pairs)}
+    a_relab.obs["patient"] = pd.Categorical(a_relab.obs["patient"].astype(str).map(remap))
+    r_relab = fl.fit(a_relab, design="~ condition + patient", sample_key="sample", block_key="patient", contrast="condition", test_intrinsic=True, align="none", seed=0, device="cpu", copy=True)
+    assert np.allclose(r_bk.leaf_table["se_log2"].values, r_relab.leaf_table["se_log2"].values, rtol=1e-6, atol=1e-8)
+    assert np.allclose(r_bk.leaf_table["state_f_stat"].values, r_relab.leaf_table["state_f_stat"].values, rtol=1e-6, atol=1e-8)
+    assert np.allclose(r_bk.intrinsic.gene_pval, r_relab.intrinsic.gene_pval, rtol=1e-6, atol=1e-8)
+
+    # 2. Longitudinal 3-timepoint omnibus (~ timepoint + patient) with block_key="patient"
+    Zl3, Xl3, sl3, tl3, pl3, ctl3 = [], [], [], [], [], []
+    for p in range(8):
+        peff = rng.normal(0, 0.3, n_cl)
+        for ti, tp in enumerate(["T0", "T1", "T2"]):
+            prob = np.exp(peff + rng.normal(0, 0.12, n_cl))
+            prob[0] *= 1.0 if ti == 0 else (1.5 if ti == 1 else 3.0)
+            prob /= prob.sum()
+            ass = rng.choice(n_cl, 300, p=prob)
+            Zl3.append((cents[ass] + rng.normal(0, 1.0, (300, K))).astype(np.float32))
+            ex = gbase[ass] + rng.normal(0, 0.4, (300, G))
+            if ti == 2:
+                ex[ass == 1] += shift_g[None, :]
+            Xl3.append(ex.astype(np.float32))
+            sl3.append(np.full(300, f"P{p}_{tp}"))
+            tl3.append(np.full(300, tp))
+            pl3.append(np.full(300, f"P{p}"))
+            ctl3.append(ass)
+    a3 = ad.AnnData(
+        X=np.vstack(Xl3),
+        obs=pd.DataFrame({
+            "sample": np.concatenate(sl3),
+            "timepoint": pd.Categorical(np.concatenate(tl3), categories=["T0", "T1", "T2"]),
+            "patient": pd.Categorical(np.concatenate(pl3)),
+            "ct": np.concatenate(ctl3),
+        }),
+    )
+    a3.obsm["X_pca"] = np.vstack(Zl3)
+    ro_no = fl.fit(a3, design="~ timepoint + patient", sample_key="sample", contrast="timepoint", test_intrinsic=True, align="none", seed=0, device="cpu", copy=True)
+    ro_bk = fl.fit(a3, design="~ timepoint + patient", sample_key="sample", block_key="patient", contrast="timepoint", test_intrinsic=True, align="none", seed=0, device="cpu", copy=True)
+    f_ratio_omni = float(ro_bk.leaf_table["state_f_stat"].median() / max(ro_no.leaf_table["state_f_stat"].median(), 1e-12))
+    assert 0.80 <= f_ratio_omni <= 1.25, f"Omnibus block_key state F distorted: ratio={f_ratio_omni:.3f}"
+
+
+def test_within_and_between_block_rotation_calibration():
+    """Verify block-coupled rotation stays calibrated across equal/unequal paired, longitudinal q>=2, within-block covariate, and mixed-block nulls."""
+    # 1. Equal-count AND unequal-count 4-pair nulls (~ condition + patient, block_key="patient", rotation regime)
+    for tag, nd_pair in [("equal", (120, 120)), ("unequal", (60, 240))]:
+        da_hits = st_hits = gene_hits = 0
+        n_seeds = 15
+        for s in range(n_seeds):
+            rg = np.random.default_rng(8200 + (0 if tag == "equal" else 50) + s)
+            Zl, Xl, sl, cl, pl = [], [], [], [], []
+            for p in range(4):
+                peff = rg.normal(0, 0.5, (1, 40))
+                for cond in (0, 1):
+                    nd = nd_pair[cond]
+                    Zl.append(rg.normal(0, 1.0, (nd, 10)).astype(np.float32))
+                    Xl.append((peff + rg.normal(0, 0.25, (1, 40)) + rg.normal(0, 0.4, (nd, 40))).astype(np.float32))
+                    sl.append(np.full(nd, f"P{p}_{cond}"))
+                    cl.append(np.full(nd, "case" if cond else "ctrl"))
+                    pl.append(np.full(nd, f"P{p}"))
+            a = ad.AnnData(
+                X=np.vstack(Xl),
+                obs=pd.DataFrame({
+                    "sample": np.concatenate(sl),
+                    "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+                    "patient": pd.Categorical(np.concatenate(pl)),
+                }),
+            )
+            a.obsm["X_pca"] = np.vstack(Zl)
+            r = fl.fit(a, design="~ condition + patient", sample_key="sample", block_key="patient", contrast="condition", test_intrinsic=True, align="none", seed=s, device="cpu")
+            assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
+            da_hits += int(r.da_sig.any())
+            st_hits += int(r.state_sig.any())
+            gene_hits += int((r.intrinsic.gene_fdr <= 0.05).any())
+        assert st_hits <= 3, f"4-pair {tag}-count block_key rotation state null anti-conservative: {st_hits}/{n_seeds}"
+        assert da_hits <= 3, f"4-pair {tag}-count block_key DA null anti-conservative: {da_hits}/{n_seeds}"
+        assert gene_hits <= 3, f"4-pair {tag}-count block_key gene null anti-conservative: {gene_hits}/{n_seeds}"
+
+    # 2. Longitudinal 3-timepoint omnibus (q=2) rotation null (~ timepoint + patient + visit_score, block_key="patient")
+    omni_hits = 0
+    for s in range(10):
+        rg = np.random.default_rng(8350 + s)
+        Zl, Xl, sl, tl, pl, vl = [], [], [], [], [], []
+        for p in range(6):
+            peff = rg.normal(0, 0.5, (1, 40))
+            for tp in ("T0", "T1", "T2"):
+                nd = 100
+                Zl.append(rg.normal(0, 1.0, (nd, 10)).astype(np.float32))
+                Xl.append((peff + rg.normal(0, 0.25, (1, 40)) + rg.normal(0, 0.4, (nd, 40))).astype(np.float32))
+                sl.append(np.full(nd, f"P{p}_{tp}"))
+                tl.append(np.full(nd, tp))
+                pl.append(np.full(nd, f"P{p}"))
+                vl.append(np.full(nd, float(rg.normal(0, 1.0))))
+        a = ad.AnnData(
+            X=np.vstack(Xl),
+            obs=pd.DataFrame({
+                "sample": np.concatenate(sl),
+                "timepoint": pd.Categorical(np.concatenate(tl), categories=["T0", "T1", "T2"]),
+                "patient": pd.Categorical(np.concatenate(pl)),
+                "visit_score": np.concatenate(vl),
+            }),
+        )
+        a.obsm["X_pca"] = np.vstack(Zl)
+        r = fl.fit(a, design="~ timepoint + patient + visit_score", sample_key="sample", block_key="patient", contrast="timepoint", test_intrinsic=True, align="none", seed=s, device="cpu")
+        assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
+        omni_hits += int(r.state_sig.any())
+    assert omni_hits <= 2, f"Longitudinal q=2 rotation null anti-conservative: {omni_hits}/10"
+
+    # 3. Between-block repeated biopsies with a within-block-varying nuisance covariate (~ condition + visit_score, block_key="patient")
+    hits_bet = 0
+    for s in range(10):
+        rg = np.random.default_rng(8300 + s)
+        Zl, Xl, sl, cl, pl, vl = [], [], [], [], [], []
+        for p in range(12):
+            cond = "case" if p >= 6 else "ctrl"
+            geff = rg.normal(0, 0.6, (1, 40))
+            for b in range(3):
+                nd = int(rg.integers(60, 180))
+                Zl.append(rg.normal(0, 1.0, (nd, 10)).astype(np.float32))
+                Xl.append((geff + rg.normal(0, 0.3, (nd, 40))).astype(np.float32))
+                sl.append(np.full(nd, f"P{p:02d}_B{b}"))
+                cl.append(np.full(nd, cond))
+                pl.append(np.full(nd, f"P{p:02d}"))
+                vl.append(np.full(nd, float(rg.normal(0, 1.0))))
+        a = ad.AnnData(
+            X=np.vstack(Xl),
+            obs=pd.DataFrame({
+                "sample": np.concatenate(sl),
+                "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+                "patient": np.concatenate(pl),
+                "visit_score": np.concatenate(vl),
+            }),
+        )
+        a.obsm["X_pca"] = np.vstack(Zl)
+        r = fl.fit(a, design="~ condition + visit_score", sample_key="sample", block_key="patient", contrast="condition", test_intrinsic=True, align="none", seed=s, device="cpu")
+        assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
+        hits_bet += int(r.state_sig.any())
+    assert hits_bet <= 2, f"Between-block within-block-covariate rotation null anti-conservative: {hits_bet}/10"
+
+    # 4. Mixed singleton + multi-biopsy null (~ condition + age, block_key="patient")
+    hits_mix = 0
+    for s in range(10):
+        rg = np.random.default_rng(8400 + s)
+        Zl, Xl, sl, cl, pl, al = [], [], [], [], [], []
+        # 4 paired patients + 6 singleton patients
+        for p in range(10):
+            geff = rg.normal(0, 0.4, (1, 40))
+            conds = (0, 1) if p < 4 else (0 if p < 7 else 1,)
+            for ci, cond in enumerate(conds):
+                nd = 100
+                Zl.append(rg.normal(0, 1.0, (nd, 10)).astype(np.float32))
+                Xl.append((geff + rg.normal(0, 0.25, (1, 40)) + rg.normal(0, 0.3, (nd, 40))).astype(np.float32))
+                sl.append(np.full(nd, f"P{p:02d}_{ci}"))
+                cl.append(np.full(nd, "case" if cond else "ctrl"))
+                pl.append(np.full(nd, f"P{p:02d}"))
+                al.append(np.full(nd, float(rg.normal(0, 1.0))))
+        a = ad.AnnData(
+            X=np.vstack(Xl),
+            obs=pd.DataFrame({
+                "sample": np.concatenate(sl),
+                "condition": pd.Categorical(np.concatenate(cl), categories=["ctrl", "case"]),
+                "patient": np.concatenate(pl),
+                "age": np.concatenate(al),
+            }),
+        )
+        a.obsm["X_pca"] = np.vstack(Zl)
+        r = fl.fit(a, design="~ condition + age", sample_key="sample", block_key="patient", contrast="condition", test_intrinsic=True, align="none", seed=s, device="cpu")
+        assert r.intrinsic.calibration_regime == "donor_coupled_orthogonal_rotation"
+        hits_mix += int(r.state_sig.any())
+    assert hits_mix <= 2, f"Mixed singleton+multi-biopsy rotation null anti-conservative: {hits_mix}/10"

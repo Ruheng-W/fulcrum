@@ -8,11 +8,37 @@ from scipy.stats import t as student_t
 from .quantize import QuantizedManifold, project_leaf_values_streaming
 from .glmm import smyth_eb_shrink
 from .calibration import (
+    _encode_target_rows,
     count_exact_permutations,
     generate_stratified_permutations,
     weighted_bh_qvals,
     _empirical_pvals_pooled,
 )
+
+
+def _block_contrast_leverage_ortho(
+    G_loc: np.ndarray,
+    Q0: np.ndarray,
+    U_mat: np.ndarray,
+    j_col: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Contrast-space Rayleigh-quotient block leverage for orthonormal residualized basis U_mat.
+
+    For direction U_mat[:, j_col], let w_g = G_loc[g] * U_mat[:, j_col]. Under H_full = Q0 Q0^T + U U^T:
+      h_g = (||Q0^T w_g||^2 + ||U_mat^T w_g||^2) / ||w_g||^2 in [0, 1].
+    Returns (active_mask, W_active, h_active) restricted to blocks with ||w_g||^2 > 1e-12.
+    """
+    W_g = G_loc * U_mat[:, j_col][None, :]
+    w_n2 = np.sum(W_g * W_g, axis=1)
+    act = w_n2 > 1e-12
+    if not np.any(act):
+        return act, W_g[:0], np.empty(0, dtype=np.float64)
+    W_a = W_g[act]
+    Q0W = W_a @ Q0
+    UW = W_a @ U_mat
+    h_a = np.clip((np.sum(Q0W * Q0W, axis=1) + np.sum(UW * UW, axis=1)) / w_n2[act], 0.0, 1.0)
+    return act, W_a, h_a
 
 
 @dataclass
@@ -188,9 +214,14 @@ def test_intrinsic_state_shift(
     if has_blocks:
         _, blk_inv_all = np.unique(np.asarray(sample_blocks), return_inverse=True)
         n_blks_all = int(blk_inv_all.max()) + 1
+        t_codes_all = _encode_target_rows(Xp_obs[:, 0] if q == 1 else Xp_obs)
+        target_const_in_blk = all(
+            len(np.unique(t_codes_all[blk_inv_all == g])) == 1 for g in range(n_blks_all)
+        )
     else:
         blk_inv_all = np.arange(D, dtype=np.int64)
         n_blks_all = D
+        target_const_in_blk = False
 
     # Pre-generate unified global null draws ONCE before leaf loop -> ZERO stored (M, D, D) Grams!
     rng = np.random.default_rng(seed + 17)
@@ -211,12 +242,22 @@ def test_intrinsic_state_shift(
         else:
             perm_Xp = perm_draws  # (B_eff, D, q)
         rot_mat = None
+        rot_blk_units = None
+        rot_samp_raw = None
     else:
         regime = "donor_coupled_orthogonal_rotation"
         B_eff = B
-        # Langsrud (2005) block-coupled Gaussian rotation directions: (B_eff, n_blks_all, q) -> broadcast to D!
-        rot_units = rng.standard_normal((B_eff, n_blks_all, q))
-        rot_mat = rot_units[:, blk_inv_all, :]  # (B_eff, D, q)
+        if has_blocks:
+            # Pre-generate coupled between-block and within-block Gaussian rotations
+            # (valid under sphericity for between-block repeated biopsies and within-block paired/longitudinal designs).
+            rot_blk_units = rng.standard_normal((B_eff, n_blks_all, q))
+            rot_samp_raw = rng.standard_normal((B_eff, D, q))
+            rot_mat = None
+        else:
+            # Langsrud (2005) donor-coupled Gaussian rotation directions: (B_eff, D, q)
+            rot_mat = rng.standard_normal((B_eff, D, q))
+            rot_blk_units = None
+            rot_samp_raw = None
         perm_Xp = None
 
     leaf_obs_F = np.zeros(M, dtype=np.float64)
@@ -318,19 +359,19 @@ def test_intrinsic_state_shift(
             h_p = np.sum(U_mat * U_mat, axis=1)
             h_f = h0_d + h_p
             if G_loc is not None:
-                # Cluster-summed HC2: E_tilde = R_tilde - U (U^T R_tilde) -> Gram of residual E = G - U GU^T - GU U^T + U (U^T G U) U^T
-                # Cluster-level trace variance = sum_g (1/(1-h_g)) * ||sum_{d in g} U_d E_d^T||_F^2
-                # Compute exact residual Gram E_sub (n_pres, n_pres)
+                # Cluster-summed HC2 with contrast-space Rayleigh-quotient block leverage (capped at 0.90)
                 UG = U_mat.T @ G_sub
                 UtGU = UG @ U_mat
                 E_sub = G_sub - U_mat @ UG - GU @ U_mat.T + (U_mat @ UtGU) @ U_mat.T
-                h_g = np.clip(G_loc @ h_f, 0.0, 0.90)
-                if float(np.max(h_g)) < 1.0 - 1e-4:
-                    v_sum = 0.0
-                    for j_q in range(q):
-                        W_g = G_loc * U_mat[:, j_q][None, :]  # (n_bl, n_pres)
-                        diag_w = np.sum((W_g @ E_sub) * W_g, axis=1)
-                        v_sum += float(np.sum(np.maximum(diag_w, 0.0) / (1.0 - h_g)))
+                v_sum = 0.0
+                for j_q in range(q):
+                    _, W_a, h_a = _block_contrast_leverage_ortho(G_loc, Q0, U_mat, j_col=j_q)
+                    if len(h_a) == 0:
+                        continue
+                    h_cap = np.minimum(h_a, 0.90)
+                    diag_w = np.sum((W_a @ E_sub) * W_a, axis=1)
+                    v_sum += float(np.sum(np.maximum(diag_w, 0.0) / (1.0 - h_cap)))
+                if v_sum > 0.0:
                     v_eff = max(v_sum, 1e-12 * ss_tot)
                 else:
                     v_eff = max((ss_tot - ss_c) * float(q) / df_m, 1e-12 * ss_tot)
@@ -375,9 +416,42 @@ def test_intrinsic_state_shift(
                 v_eff_b = np.where(good_h, np.maximum(v_hc2_b, 1e-12 * ss_tot), v_pool_b)
                 null_F[valid_b, m] = ss_c_b / v_eff_b
         else:
-            # General multi-DoF (q >= 2) or block-clustered exact HC2 null draws
+            # General multi-DoF (q >= 2) or block-clustered HC2 null draws (identical _hc2_stat_from_U studentization)
+            if not use_perm and has_blocks and G_loc is not None:
+                blk_pres = blk_inv_all[pres_donors]
+                if not target_const_in_blk:
+                    # Expression-blind between-block vs within-block energy decomposition of U_xp
+                    B_sw = G_loc * sw[None, :]  # (n_bl, n_pres)
+                    b_n2 = np.maximum(np.sum(B_sw * B_sw, axis=1), 1e-30)
+                    proj_B_xp = (B_sw @ U_xp) / np.sqrt(b_n2)[:, None]
+                    f_bet = float(np.clip(np.sum(proj_B_xp * proj_B_xp) / float(q), 0.0, 1.0))
+                    f_wit = max(1.0 - f_bet, 0.0)
+                    # Energy-matched scaling for genuinely mixed between/within contrasts without block fixed effects
+                    scale_bet = math.sqrt(f_bet / max(float(np.sum(sw * sw)), 1e-12))
+                    scale_wit = math.sqrt(f_wit / max(float(n_pres - G_loc.shape[0]), 1.0))
             for bi in range(B_eff):
-                Z_b = (perm_Xp[bi, pres_donors, :] * sw[:, None]) if use_perm else rot_mat[bi, pres_donors, :]
+                if use_perm:
+                    Z_b = perm_Xp[bi, pres_donors, :] * sw[:, None]
+                elif has_blocks and G_loc is not None:
+                    if target_const_in_blk:
+                        # Between-block contrast (including with within-block-varying nuisance covariates):
+                        # pure block-level rotation weighted by sw, projected orthogonal to Q0 below.
+                        Z_b = rot_blk_units[bi, blk_pres, :] * sw[:, None]
+                    elif f_wit >= 1.0 - 1e-6:
+                        # Pure within-block contrast (paired/longitudinal, with or without block fixed effects)
+                        Z_r = rot_samp_raw[bi, pres_donors, :]
+                        Z_b = Z_r - B_sw.T @ ((B_sw @ Z_r) / b_n2[:, None])
+                    elif f_bet >= 1.0 - 1e-6:
+                        Z_b = rot_blk_units[bi, blk_pres, :] * sw[:, None]
+                    else:
+                        Z_bet = rot_blk_units[bi, blk_pres, :] * sw[:, None]
+                        Z_r = rot_samp_raw[bi, pres_donors, :]
+                        Z_wit = Z_r - B_sw.T @ ((B_sw @ Z_r) / b_n2[:, None])
+                        Z_b = scale_bet * Z_bet + scale_wit * Z_wit
+                elif rot_mat is not None:
+                    Z_b = rot_mat[bi, pres_donors, :]
+                else:
+                    Z_b = rot_samp_raw[bi, pres_donors, :]
                 Z_o = Z_b - Q0 @ (Q0.T @ Z_b)
                 Ub_i, sb_i, _ = np.linalg.svd(Z_o, full_matrices=False)
                 if len(sb_i) >= q and float(sb_i[-1]) > 1e-8:
@@ -399,13 +473,15 @@ def test_intrinsic_state_shift(
                 h_full = h0_d + u_xp * u_xp
                 e_mat = R_tilde - np.outer(u_xp, proj_g)
                 if G_loc is not None:
-                    # Cluster-summed (block-level) HC3 + leave-one-block-out contrast & block df
-                    h_g = G_loc @ h_full
-                    estimable = (G_loc.shape[0] >= 3) and (float(np.max(h_g)) < 1.0 - 1e-6)
+                    # Cluster-summed (block-level) HC3 + leave-one-block-out contrast with
+                    # contrast-space Rayleigh-quotient block leverage in [0, 1]
+                    _, W_act, h_g_act = _block_contrast_leverage_ortho(G_loc, Q0, u_xp[:, None], j_col=0)
+                    n_act_blk = len(h_g_act)
+                    estimable = (n_act_blk >= 3) and (float(np.max(h_g_act)) < 1.0 - 1e-6)
                     if estimable:
-                        df_gene = max(float(G_loc.shape[0] - 2), 1.0)
-                        inv_1mh_g = 1.0 / (1.0 - h_g)
-                        delta_mat = (inv_1mh_g[:, None]) * (G_loc @ (u_xp[:, None] * e_mat))
+                        df_gene = max(float(n_act_blk - 2), 1.0)
+                        inv_1mh_g = 1.0 / (1.0 - h_g_act)
+                        delta_mat = (inv_1mh_g[:, None]) * (W_act @ e_mat)
                         s2_hc3 = np.sum(delta_mat * delta_mat, axis=0)
                         s2_eff = np.maximum(s2_g, s2_hc3)
                 else:

@@ -253,6 +253,78 @@ def correlated_sure_witness_batch(
     return best_lam, best_beta, best_se, t_sure
 
 
+def _block_contrast_leverage_1dof(
+    G_mat: np.ndarray,
+    W0: np.ndarray,
+    x_orth: np.ndarray,
+    X0: np.ndarray,
+    X0W0X0_inv: np.ndarray,
+    info: np.ndarray,
+    w_blk: np.ndarray,
+) -> np.ndarray:
+    """
+    Contrast-space Rayleigh-quotient block leverage in [0, 0.90] for 1-DoF cluster HC2.
+
+    For block g with contrast weight vector c_g = W_g x_{orth,g}, under working independence
+    Var(c_g^T e_g) = sigma^2 * info * w_g * (1 - h_g), where
+      h_g = (A_g^T (X0^T W0 X0)^{-1} A_g / info) / w_g + w_g,  A_g = sum_{d in g} W0_d x_{orth,d} X0_d.
+    This is the scalar contrast-specific analogue of Pustejovsky & Tipton (2018) CR2 handling
+    of absorbed fixed effects: it equals G_mat @ h_full when X0 and x are block-constant, and
+    remains bounded in [0, 1] when X0 includes block fixed effects.
+    """
+    Bb, _, M = x_orth.shape
+    n_units = G_mat.shape[0]
+    P0 = X0.shape[1]
+    Wx = W0[None, :, :] * x_orth  # (Bb, D, M)
+    h0_num = np.empty((Bb, n_units, M), dtype=np.float64)
+    m_step = max(1, int(2_000_000 // max(n_units * P0, 1)))
+    for bi in range(Bb):
+        for m0 in range(0, M, m_step):
+            m1 = min(m0 + m_step, M)
+            A_sub = np.einsum("gd,dm,dr->gmr", G_mat, Wx[bi, :, m0:m1], X0, optimize=True)
+            QA = np.einsum("mrs,gms->gmr", X0W0X0_inv[m0:m1], A_sub, optimize=True)
+            h0_num[bi, :, m0:m1] = np.maximum(np.sum(A_sub * QA, axis=2), 0.0)
+    h0_num /= info[:, None, :]
+    return np.clip(np.where(w_blk > 1e-12, h0_num / np.maximum(w_blk, 1e-12) + w_blk, 0.0), 0.0, 0.90)
+
+
+def _block_contrast_leverage_omnibus(
+    G_mat: np.ndarray,
+    W0: np.ndarray,
+    Xp_orth: np.ndarray,
+    X0: np.ndarray,
+    X0W0X0_inv: np.ndarray,
+    Info_inv: np.ndarray,
+    w_g: np.ndarray,
+) -> np.ndarray:
+    """
+    Trace-averaged contrast-space block leverage in [0, 0.90] for q-DoF omnibus cluster HC2.
+
+    Satisfies E[u_g^T I^{-1} u_g] = sigma^2 * (q * w_g) * (1 - h_g), where
+      h_g = (tr(I^{-1} A_g^T (X0^T W0 X0)^{-1} A_g) + tr((I^{-1} S_g)^2)) / (q * w_g),
+    matching the 1-DoF Rayleigh quotient when q = 1 and remaining in [0, 1] under block fixed effects.
+    """
+    Bb, _, n_q, M = Xp_orth.shape
+    n_units = G_mat.shape[0]
+    P0 = X0.shape[1]
+    WXp = W0[None, :, None, :] * Xp_orth  # (Bb, D, n_q, M)
+    qw_g = float(n_q) * w_g
+    h_num = np.empty((Bb, n_units, M), dtype=np.float64)
+    m_step = max(1, int(2_000_000 // max(n_units * n_q * max(P0, n_q), 1)))
+    for bi in range(Bb):
+        for m0 in range(0, M, m_step):
+            m1 = min(m0 + m_step, M)
+            A_sub = np.einsum("gd,djm,dr->gmrj", G_mat, WXp[bi, :, :, m0:m1], X0, optimize=True)
+            QA = np.einsum("mrs,gmsj->gmrj", X0W0X0_inv[m0:m1], A_sub, optimize=True)
+            B_mat = np.einsum("gmrj,gmrk->gmjk", A_sub, QA, optimize=True)
+            t0 = np.maximum(np.einsum("mjk,gmjk->gm", Info_inv[bi, m0:m1], B_mat, optimize=True), 0.0)
+            S_sub = np.einsum("gd,djm,dkm->gmjk", G_mat, WXp[bi, :, :, m0:m1], Xp_orth[bi, :, :, m0:m1], optimize=True)
+            IS = np.einsum("mij,gmjk->gmik", Info_inv[bi, m0:m1], S_sub, optimize=True)
+            tp = np.maximum(np.einsum("gmik,gmki->gm", IS, IS, optimize=True), 0.0)
+            h_num[bi, :, m0:m1] = t0 + tp
+    return np.clip(np.where(qw_g > 1e-12, h_num / np.maximum(qw_g, 1e-12), 0.0), 0.0, 0.90)
+
+
 def run_exchangeable_da_inference(
     null_leaf: NullOnlyFit,
     C_leaf: np.ndarray,
@@ -333,23 +405,22 @@ def run_exchangeable_da_inference(
         score = np.sum(x_orth * sr_blk, axis=1)
         beta = score / info
         r_full = r0_blk - beta[:, None, :] * (W0[None, :, :] * x_orth)
-        h_full = np.clip(h0_mat[None, :, :] + (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], 0.0, 0.90)
-        inv_1mh = 1.0 / (1.0 - h_full)
 
         if has_blocks and G_mat is not None:
-            # Cluster-summed HC2 (Cameron-Gelbach-Miller): sum x_orth * r_full within each biological block!
+            # Cluster-summed HC2 (Cameron-Gelbach-Miller) with contrast-space block leverage
             u_raw = x_orth * r_full  # (Bb, D, M)
             u_blk = np.einsum("gd,bdm->bgm", G_mat, u_raw, optimize=True)  # (Bb, n_units, M)
-            # Block-level leverage (sum of diagonal leverages in block, capped at 0.90)
-            h_blk = np.clip(np.einsum("gd,bdm->bgm", G_mat, h_full, optimize=True), 0.0, 0.90)
+            w_blk = np.einsum("gd,bdm->bgm", G_mat, (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], optimize=True)
+            h_blk = _block_contrast_leverage_1dof(G_mat, W0, x_orth, X0, X0W0X0_inv, info, w_blk)
             inv_1mh_g = 1.0 / (1.0 - h_blk)
             a_hc = (u_blk * u_blk) * inv_1mh_g / info[:, None, :]
-            w_blk = np.einsum("gd,bdm->bgm", G_mat, (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], optimize=True)
             df_cap = max(float(n_units - 2), 1.0)
             df_des = np.clip((np.sum(w_blk, axis=1) ** 2) / np.maximum(np.sum(w_blk * w_blk, axis=1), 1e-12) - 1.0, 1.0, df_cap)
             df_ws = np.clip((np.sum(a_hc, axis=1) ** 2) / np.maximum(np.sum(a_hc * a_hc, axis=1), 1e-24) - 1.0, 1.0, df_cap)
             Psi = (u_blk * np.sqrt(inv_1mh_g)) / info[:, None, :]
         else:
+            h_full = np.clip(h0_mat[None, :, :] + (W0[None, :, :] * x_orth * x_orth) / info[:, None, :], 0.0, 0.90)
+            inv_1mh = 1.0 / (1.0 - h_full)
             a_hc = (x_orth * x_orth) * (r_full * r_full) * inv_1mh / info[:, None, :]
             w_hc = (W0[None, :, :] * x_orth * x_orth) / info[:, None, :]
             df_des = np.clip((np.sum(w_hc, axis=1) ** 2) / np.maximum(np.sum(w_hc * w_hc, axis=1), 1e-12) - 1.0, 1.0, df_full)
@@ -389,27 +460,25 @@ def run_exchangeable_da_inference(
         # Quadratic score form Q = s^T I^{-1} s (Bb, M)
         Q_form = np.maximum(np.einsum("bmj,bmj->bm", sc_vec, beta_vec, optimize=True), 0.0)
 
-        # Full-model residual r_full & leverage h_full
+        # Full-model residual r_full & quadratic contrast leverage h_p
         r_full = r0_blk - W0[None, :, :] * np.einsum("bdjm,bmj->bdm", Xp_orth, beta_vec, optimize=True)
-        # Quadratic leverage h_p_d = W0_dm * x_d^T I^{-1} x_d
         Ix = np.einsum("bmjk,bdkm->bdjm", Info_inv, Xp_orth, optimize=True)
         h_p = np.maximum(W0[None, :, :] * np.einsum("bdjm,bdjm->bdm", Xp_orth, Ix, optimize=True), 0.0)
-        h_full = np.clip(h0_mat[None, :, :] + h_p, 0.0, 0.90)
-        inv_1mh = 1.0 / (1.0 - h_full)
 
-        # Generalized HC2 trace dispersion phi_hc = (1/q) * tr(I^{-1} sum_g u_g u_g^T / (1 - h_g))
-        # = (1/q) * sum_g (u_g^T I^{-1} u_g) / (1 - h_g) — exact multivariate generalization of 1-DoF HC2!
+        # Generalized HC2 trace dispersion phi_hc = (1/q) * sum_g (u_g^T I^{-1} u_g) / (1 - h_g)
         u_raw = Xp_orth * r_full[:, :, None, :]  # (Bb, D, q, M)
         if has_blocks and G_mat is not None:
             u_g = np.einsum("gd,bdjm->bgjm", G_mat, u_raw, optimize=True)
-            h_g = np.clip(np.einsum("gd,bdm->bgm", G_mat, h_full, optimize=True), 0.0, 0.90)
+            w_g = np.einsum("gd,bdm->bgm", G_mat, h_p / float(q), optimize=True)
+            h_g = _block_contrast_leverage_omnibus(G_mat, W0, Xp_orth, X0, X0W0X0_inv, Info_inv, w_g)
             Iu_g = np.einsum("bmjk,bgkm->bgjm", Info_inv, u_g, optimize=True)
             a_hc = np.maximum(np.einsum("bgjm,bgjm->bgm", u_g, Iu_g, optimize=True), 0.0) / (float(q) * (1.0 - h_g))
-            w_g = np.einsum("gd,bdm->bgm", G_mat, h_p / float(q), optimize=True)
             df_cap = max(float(n_units - q - 1), 1.0)
             df_des = np.clip((np.sum(w_g, axis=1) ** 2) / np.maximum(np.sum(w_g * w_g, axis=1), 1e-12) - float(q), 1.0, df_cap)
             df_ws = np.clip((np.sum(a_hc, axis=1) ** 2) / np.maximum(np.sum(a_hc * a_hc, axis=1), 1e-24) - float(q), 1.0, df_cap)
         else:
+            h_full = np.clip(h0_mat[None, :, :] + h_p, 0.0, 0.90)
+            inv_1mh = 1.0 / (1.0 - h_full)
             Iu = np.einsum("bmjk,bdkm->bdjm", Info_inv, u_raw, optimize=True)
             a_hc = np.maximum(np.einsum("bdjm,bdjm->bdm", u_raw, Iu, optimize=True), 0.0) * inv_1mh / float(q)
             w_hc = h_p / float(q)
