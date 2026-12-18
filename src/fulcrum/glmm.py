@@ -192,11 +192,14 @@ def build_design_matrix(
             target_cols = list(range(sl.start, sl.stop))
             contrast_label = contrast if len(target_cols) > 1 else col_names[target_cols[0]]
         else:
-            matches = [
-                i for i, c in enumerate(col_names)
-                if (c.startswith(f"{contrast}[") or c.startswith(f"C({contrast})[") or c.startswith(f"C({contrast},"))
-                and ":" not in c[c.index("[") :]
-            ]
+            matches = []
+            for term in dinfo.terms:
+                if len(term.factors) != 1:
+                    continue
+                tname = term.name()
+                if tname == f"C({contrast})" or tname.startswith(f"C({contrast},"):
+                    sl = dinfo.term_name_slices[tname]
+                    matches.extend(range(sl.start, sl.stop))
             if len(matches) == 0:
                 raise ValueError(f"Contrast {contrast!r} not found in design columns {col_names}.")
             target_cols = matches

@@ -320,6 +320,45 @@ def test_api_validation_and_safety():
         fl.fit(ad_nc, design="~ condition + cell_var", sample_key="donor", device="cpu")
 
 
+@pytest.mark.parametrize(
+    "design,expected_cols",
+    [
+        ("~ C(condition)", ["C(condition)[T.B]", "C(condition)[T.C:late]"]),
+        ("~ C(condition) * C(batch)", ["C(condition)[T.B]", "C(condition)[T.C:late]"]),
+        (
+            "~ C(condition, Treatment(reference='A')) + C(batch)",
+            [
+                "C(condition, Treatment(reference='A'))[T.B]",
+                "C(condition, Treatment(reference='A'))[T.C:late]",
+            ],
+        ),
+    ],
+)
+def test_shorthand_contrast_keeps_colon_levels_and_excludes_interactions(design, expected_cols):
+    """Shorthand contrast matching C(...) must keep levels containing ':' and exclude interaction terms."""
+    from fulcrum.glmm import build_design_matrix
+
+    meta = pd.DataFrame(
+        {
+            "condition": ["A", "B", "C:late"] * 4,
+            "batch": ["x", "y"] * 6,
+        }
+    )
+    _, names, cols, *_ = build_design_matrix(meta, design, "condition")
+    exact_term = expected_cols[0].split("[", 1)[0]
+    exact = build_design_matrix(meta, design, exact_term)[2]
+    assert cols == exact
+    assert [names[j] for j in cols] == expected_cols
+    single = build_design_matrix(meta, design, expected_cols[1])[2]
+    assert single == [exact[1]]
+
+    # 2-level factor with ':' in the non-reference level must also resolve via shorthand
+    meta2 = pd.DataFrame({"condition": ["A", "B:late"] * 4})
+    _, names2, cols2, *_ = build_design_matrix(meta2, "~ C(condition)", "condition")
+    assert cols2 == [1]
+    assert [names2[j] for j in cols2] == ["C(condition)[T.B:late]"]
+
+
 def test_nan_covariate_and_multilevel_default_errors():
     """Verify clear ValueError on NaN covariates and on multi-level first factor when contrast=None."""
     adata = _make_toy_cohort(seed=11, n_donors=12, expand_ct0=2.5)
